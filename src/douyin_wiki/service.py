@@ -176,6 +176,9 @@ class DouyinWikiService(
         check = await self.image_note_downloader.check_auth()
         return check.model_dump(mode="json")
 
+    async def logout_douyin(self) -> None:
+        await self.image_note_downloader.logout()
+
     async def authenticate_video(self) -> dict[str, Any]:
         check = await self.downloader.authenticate()
         return check.model_dump(mode="json")

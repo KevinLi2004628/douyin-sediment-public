@@ -44,10 +44,23 @@ class RapidOCREngine:
             if self._engine is not None:
                 return
             try:
+                from onnxruntime import disable_telemetry_events
                 from rapidocr import EngineType, ModelType, OCRVersion, RapidOCR
             except ImportError as exc:
                 raise BackendUnavailableError("未安装 RapidOCR；运行 uv sync --extra ocr") from exc
+            disable_telemetry_events()
+            from rapidocr import __file__ as rapidocr_file
+
+            model_root = Path(rapidocr_file).parent / "models"
+            weights = {
+                "Det.model_path": model_root / "PP-OCRv6_det_small.onnx",
+                "Cls.model_path": model_root / "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+                "Rec.model_path": model_root / "PP-OCRv6_rec_small.onnx",
+            }
+            if any(not path.is_file() for path in weights.values()):
+                raise BackendUnavailableError("缺少随依赖预装的 OCR 权重")
             params = {
+                **{key: str(path) for key, path in weights.items()},
                 "Det.engine_type": EngineType.ONNXRUNTIME,
                 "Det.model_type": ModelType.SMALL,
                 "Det.ocr_version": OCRVersion.PPOCRV6,

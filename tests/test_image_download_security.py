@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import subprocess
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +21,7 @@ from douyin_wiki.adapters.image_download import (
 from douyin_wiki.adapters.image_note import PlaywrightImageNoteDownloader
 from douyin_wiki.adapters.media import (
     CapturedCdnMedia,
+    CdnCaptureOutcome,
     YtDlpDownloader,
     _download_cover_candidates,
     _info_from_aweme_detail,
@@ -35,17 +35,17 @@ HEADERS = {"Referer": "https://www.douyin.com/"}
 SIGNED = "https://p3.douyinpic.com/obj/a.jpg?x-expires=1&x-signature=ab%2Bcd%3D%2F"
 ALLOWED = [
     "https://douyinpic.com/a.jpg",
-    "http://byteimg.com/a.jpg",
     "https://pstatp.com/a.jpg",
     SIGNED,
     "https://P3.DouYinPic.COM/A.JPG",
     "https://img.pstatp.com/a.webp",
     "https://a.b.byteimg.com/a.png",
     "https://p3.douyinpic.com:443/a.jpg",
-    "http://byteimg.com:80/a.jpg",
     "https://p3.douyinpic.com/a.jpg#fragment",
 ]
 REJECTED = [
+    "http://byteimg.com/a.jpg",  # images are HTTPS only
+    "http://byteimg.com:80/a.jpg",
     "http://127.0.0.1/a.jpg",
     "http://127.0.0.1:80/a.jpg",
     "https://[::1]/a.jpg",
@@ -491,14 +491,15 @@ def _patch_cover_download(monkeypatch, tmp_path: Path, handler):
             })),
         )
 
-    def run(command, **kwargs):
-        output = command[command.index("--output") + 1].replace("%(ext)s", "mp4")
-        Path(output).write_bytes(b"video")
-        return subprocess.CompletedProcess(command, 0, "", "")
+    async def outcome(url):
+        return CdnCaptureOutcome(media=await captured(url))
+
+    async def download_direct(url, target, media_type):
+        target.write_bytes(b"video")
 
     downloader = YtDlpDownloader(MediaSettings(), tmp_path / "browser")
-    monkeypatch.setattr(downloader, "_capture_cdn_url", captured)
-    monkeypatch.setattr("douyin_wiki.adapters.media._run", run)
+    monkeypatch.setattr(downloader, "_capture_cdn_outcome", outcome)
+    monkeypatch.setattr(downloader, "_download_direct", download_direct)
     return downloader, options
 
 

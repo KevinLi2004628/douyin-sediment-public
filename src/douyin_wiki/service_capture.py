@@ -36,6 +36,21 @@ from .vault import safe_filename
 
 
 class CaptureMixin:
+    async def prepare_import_media(self, work_id: str, url: str, work_root: Path):
+        """Use the source-only import path and keep media out of the Vault."""
+        from .media_stage import prepare_image_note, prepare_video
+
+        if "/note/" in url:
+            return await prepare_image_note(
+                work_root, self.config.vault_path, work_id, url,
+                download=self.image_note_downloader.download, recognize=self.ocr.recognize,
+            )
+        return await prepare_video(
+            work_root, self.config.vault_path, work_id, url,
+            download=self.downloader.download, extract_audio=self.media.extract_audio,
+            transcribe=self.transcriber.transcribe,
+        )
+
     async def process_media_restore(self, job: JobRecord) -> JobRecord:
         entry_id = str(job.artifacts.get("entry_id") or "")
         entry = self.database.get_entry(entry_id)

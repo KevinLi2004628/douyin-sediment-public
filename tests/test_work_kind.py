@@ -153,6 +153,12 @@ def fake_probe_browser(monkeypatch, payload, *, status=200, text="作品正文")
     class Context:
         pages = [Page()]
 
+        async def route(self, *_):
+            return None
+
+        async def route_web_socket(self, *_):
+            return None
+
         async def close(self):
             closed.append(True)
 

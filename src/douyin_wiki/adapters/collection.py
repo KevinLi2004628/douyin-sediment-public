@@ -11,6 +11,8 @@ from ..config import MediaSettings
 from ..errors import BrowserAuthRequiredError, ExternalToolError
 from .collection_api import parse_collection_page
 from .collection_browser import CollectionBrowserClient
+from .egress import install_browser_guard
+from .egress_proxy import browser_network, proxy_options
 from .favorites import DouyinFavoritesAdapter
 from .image_note import PlaywrightImageNoteDownloader, _page_auth_blocked, _usable_auth_cookies
 
@@ -67,10 +69,15 @@ class DouyinCollectionAdapter(PlaywrightImageNoteDownloader):
             raise ValueError("合集编号或每页数量不合法")
         from playwright.async_api import async_playwright
 
-        async with self._locked_profile(), async_playwright() as playwright:
+        async with (
+            self._locked_profile(),
+            async_playwright() as playwright,
+            browser_network() as endpoint,
+        ):
             context = await playwright.chromium.launch_persistent_context(
-                **self._launch_options(headless=True)
+                **self._launch_options(headless=True), **proxy_options(endpoint)
             )
+            await install_browser_guard(context)
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
                 cookies = await context.cookies("https://www.douyin.com/")

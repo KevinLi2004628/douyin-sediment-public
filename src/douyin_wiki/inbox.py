@@ -1,0 +1,275 @@
+"""Read and refresh the Obsidian checklist without regenerating existing rows."""
+
+import fcntl
+import os
+import re
+import tempfile
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from stat import S_ISREG
+
+from .inbox_render import (
+    ChecklistItem,
+    inventory_group,
+    render_checklist,
+    render_checklist_line,
+)
+
+_TASK = re.compile(r"^\s*- \[([ xX])\] ")
+_BLOCK = re.compile(r"(?<!\\)(?<=\s)\^dy([0-9]+)(?=\s|$)")
+# Only headings the tool writes: "2026-11-24 清点" groups and legacy "2026-11" months.
+_GROUP = re.compile(r"^## (\d{4}-\d{2}-\d{2} 清点|\d{4}-(?:0[1-9]|1[0-2]))（\d+ 条）$")
+_LINK = re.compile(r"\[▶\]\((?:<[^>]*>|[^)]*)\)")
+_UNAVAILABLE = re.compile(r"^(?:🆕 )?(?:🖼 )?⚠️ 不可用(?:（| · )")
+_IMPORTED = re.compile(r"^(?:🆕 )?(?:🖼 )?✅ ")
+_REFRESH_RETRIES = 3
+
+
+class ChecklistConflict(ValueError):
+    """The checklist needs attention before it can be safely used."""
+
+
+def _rows(lines: list[str]) -> dict[int, tuple[str, bool]]:
+    rows = {}
+    seen = set()
+    for index, line in enumerate(lines):
+        task = _TASK.match(line)
+        if not task:
+            continue
+        tail = _LINK.split(line, maxsplit=1)
+        if len(tail) == 1 and " // " in line:
+            tail = [line.split(" // ", 1)[0]]
+        markers = list(_BLOCK.finditer(tail[-1]))
+        rest = tail[-1][markers[0].end() :].strip() if markers else ""
+        if len(markers) != 1 or (rest and not rest.startswith("//")):
+            raise ChecklistConflict(f"清单第 {index + 1} 行的作品 ID 标记无效")
+        work_id = markers[0][1]
+        if work_id in seen:
+            raise ChecklistConflict(f"清单重复出现作品 ID {work_id}")
+        seen.add(work_id)
+        rows[index] = work_id, task[1].lower() == "x"
+    return rows
+
+
+def parse_selection(text: str) -> list[str]:
+    """Return checked work IDs in checklist order, rejecting ambiguous rows."""
+    return [work_id for work_id, checked in _rows(text.splitlines()).values() if checked]
+
+
+def _merge(text: str, items: list[ChecklistItem], updated_at: datetime) -> str:
+    lines = text.splitlines()
+    rows = _rows(lines)
+    existing = {work_id for work_id, _ in rows.values()}
+    new = {}
+    for item in items:
+        if not re.fullmatch(r"[0-9]+", item.work_id):
+            raise ChecklistConflict("收藏数据中有无效的作品 ID")
+        if item.work_id not in existing:
+            new.setdefault(item.work_id, replace(item, new=True))
+    if not rows and (not text or lines == ["# 抖音待选清单", "", "暂无收藏"]):
+        return render_checklist(list(new.values()), updated_at)
+
+    prefix = []
+    groups: dict[str, list[str]] = {}
+    section = prefix
+    for index, line in enumerate(lines):
+        group = _GROUP.fullmatch(line)
+        if group:
+            if group[1] in groups:
+                raise ChecklistConflict(f"清单重复出现分组 {group[1]}")
+            section = groups[group[1]] = []
+            continue
+        if index in rows:
+            if section is prefix or any(row.startswith("## ") for row in section):
+                raise ChecklistConflict(f"清单第 {index + 1} 行不在清点分组下")
+            line = re.sub(r"^(\s*- \[[ xX]\] )🆕 ", r"\1", line, count=1)
+        section.append(line)
+
+    if new:
+        today = inventory_group(updated_at)
+        if today not in groups:
+            groups = {today: [], **groups}
+    for item in new.values():
+        section = groups[today]
+        insert_at = next(
+            (i for i, line in enumerate(section) if line.startswith("## ")), len(section)
+        )
+        while insert_at and not section[insert_at - 1]:
+            insert_at -= 1
+        section.insert(insert_at, render_checklist_line(item))
+
+    checked_count = sum(checked for _, checked in rows.values())
+    checked_count += sum(item.checked for item in new.values())
+    imported_count = sum(bool(_IMPORTED.match(_TASK.sub("", lines[i], count=1))) for i in rows)
+    imported_count += sum(item.status == "imported" for item in new.values())
+    summary = (
+        f"> 更新于 {updated_at:%Y-%m-%d %H:%M} · 共 {len(rows) + len(new)} 条"
+        f" · 本次新增 {len(new)} · 已勾选 {checked_count}"
+        f" · 已入库 {imported_count}"
+    )
+    for index, line in enumerate(prefix):
+        if line.startswith("> 更新于 "):
+            prefix[index] = summary
+            break
+    output = prefix
+    for name, section in groups.items():
+        while output and not output[-1]:
+            output.pop()
+        count = sum(bool(_TASK.match(line)) for line in section)
+        output.extend(["", f"## {name}（{count} 条）", *section])
+    return "\n".join(output).rstrip("\n") + "\n"
+
+
+def _read_snapshot(path: Path) -> tuple[int, int, bytes] | None:
+    try:
+        with path.open("rb") as handle:
+            info = os.fstat(handle.fileno())
+            return info.st_ino, info.st_mtime_ns, handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def refresh_checklist(
+    path: Path, items: list[ChecklistItem], updated_at: datetime, *, lock_path: Path
+) -> None:
+    """Merge fresh inventory under a tool lock and recheck before replacement."""
+    update_checklist(path, lambda text: _merge(text, items, updated_at), lock_path=lock_path)
+
+
+def update_checklist(
+    path: Path, transform: Callable[[str], str], *, lock_path: Path, existing_only: bool = False
+) -> None:
+    if not existing_only:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        for _ in range(_REFRESH_RETRIES):
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                pass
+            else:
+                if not S_ISREG(mode):
+                    raise ChecklistConflict("清单路径必须指向普通文件")
+            snapshot = _read_snapshot(path)
+            if existing_only and snapshot is None:
+                return
+            original = snapshot[2] if snapshot else b""
+            updated = transform(original.decode("utf-8")).encode("utf-8")
+            if original == updated:
+                return
+            descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+            try:
+                with os.fdopen(descriptor, "wb") as staged:
+                    staged.write(updated)
+                    staged.flush()
+                    os.fsync(staged.fileno())
+                if snapshot == _read_snapshot(path) and not path.is_symlink():
+                    os.replace(name, path)
+                    return
+            finally:
+                Path(name).unlink(missing_ok=True)
+    raise ChecklistConflict("清单在更新期间持续变化，请稍后重新更新")
+
+
+def checklist_rows(text: str) -> dict[str, str]:
+    """Read the exact original row for each work ID."""
+    lines = text.splitlines()
+    return {work_id: lines[index] for index, (work_id, _) in _rows(lines).items()}
+
+
+def row_remark(row: str) -> str:
+    """The user's ``// 备注`` on one checklist row, without the ID marker.
+
+    Only text after the ``[▶](...)`` link counts, so a ``//`` inside the title is not a remark.
+    """
+    parts = _LINK.split(row, maxsplit=1)
+    tail = parts[1] if len(parts) == 2 else row
+    match = re.search(r"(?:^|\s)//(.*)$", tail)
+    if match is None:
+        return ""
+    return _BLOCK.sub("", match[1]).strip()
+
+
+def is_unavailable_row(row: str) -> bool:
+    return bool(_UNAVAILABLE.match(_TASK.sub("", row, count=1)))
+
+
+def apply_import_status(
+    text: str, work_id: str, *, source: str = "", failures: int = 0, unavailable: bool = False
+) -> str:
+    """Apply a status to the latest row while retaining the user's text."""
+    lines = text.splitlines(keepends=True)
+    for index, (row_id, _) in _rows(text.splitlines()).items():
+        if row_id != work_id:
+            continue
+        line = lines[index]
+        if unavailable and is_unavailable_row(line):
+            break
+        if source and _IMPORTED.match(_TASK.sub("", line, count=1)):
+            break
+        if source and ("[[" + source + "]]") not in line:
+            link = _LINK.search(line)
+            marker = _BLOCK.search(line)
+            if link or marker:
+                end = link.end() if link else marker.start() - 1
+                line = line[:end] + f" → [[{source}]]" + line[end:]
+        check = _TASK.match(line)
+        assert check is not None
+        body = line[check.end() :]
+        markers = re.match(r"^(?:🆕 )?(?:🖼 )?", body)
+        assert markers is not None
+        body = re.sub(r"^❌ 失败 [0-9]+ 次[^·]* · ", "", body[markers.end() :])
+        prefix = check[0]
+        if failures >= 2:
+            prefix = re.sub(r"\[[xX]\]", "[ ]", prefix)
+        status = "✅ 已入库 · " if source else f"❌ 失败 {failures} 次 · "
+        if unavailable:
+            status = "⚠️ 不可用 · "
+        lines[index] = prefix + markers[0] + status + body
+        break
+    return _update_status_counts("".join(lines))
+
+
+def _update_status_counts(output: str) -> str:
+    rows = checklist_rows(output)
+    imported = sum(bool(_IMPORTED.match(_TASK.sub("", row, count=1))) for row in rows.values())
+    checked = len(parse_selection(output))
+    return re.sub(
+        r"^(> 更新于 .*? · 已勾选 )\d+ · 已入库 \d+",
+        rf"\g<1>{checked} · 已入库 {imported}",
+        output,
+        count=1,
+        flags=re.M,
+    )
+
+
+def restore_imported_rows(text: str, sources: dict[str, str]) -> str:
+    """Remove the import annotations without restoring a stale row snapshot."""
+    lines = text.splitlines(keepends=True)
+    seen = set()
+    for index, (work_id, _) in _rows(text.splitlines()).items():
+        if work_id not in sources:
+            continue
+        seen.add(work_id)
+        line = lines[index]
+        task = _TASK.match(line)
+        assert task is not None
+        body = line[task.end() :]
+        link = _LINK.search(body)
+        marker = _BLOCK.search(body)
+        annotation = f" → [[{sources[work_id]}]]"
+        if _IMPORTED.match(body):
+            position = link.end() if link else body.find(annotation)
+            if position < 0 or not body.startswith(annotation, position):
+                raise ChecklistConflict(f"作品 {work_id} 的清单链接已经改变")
+            body = body[:position] + body[position + len(annotation) :]
+            body = body.replace("✅ 已入库 · ", "", 1)
+        elif not marker:
+            raise ChecklistConflict(f"找不到作品 {work_id} 的清单标记")
+        lines[index] = task[0][: task.start(1)] + "x] " + body
+    if seen != sources.keys():
+        raise ChecklistConflict("撤销所需的清单条目已被移除")
+    return _update_status_counts("".join(lines))

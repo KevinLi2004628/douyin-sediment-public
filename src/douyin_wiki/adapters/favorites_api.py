@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from ..errors import BrowserAuthRequiredError, ExternalToolError
+from ..errors import BrowserAuthRequiredError, CollectionPausedError, ExternalToolError
 from ..favorites_models import FavoriteFolder, FavoriteWork
 
 Resource = Literal["directory", "folder"]
@@ -82,15 +82,15 @@ def _work(record: dict[str, Any], folder_id: str | None) -> tuple[FavoriteWork |
         article = False
     image_info = record.get("image_post_info")
     images = record.get("images")
+    nested_images = image_info.get("images") if isinstance(image_info, dict) else None
+    image_list = images if isinstance(images, list) and images else nested_images
+    image_count = len(image_list) if isinstance(image_list, list) and image_list else None
+    video = record.get("video")
     if article:
         route, kind = "article", "article"
-    elif (isinstance(images, list) and bool(images)) or (
-        isinstance(image_info, dict)
-        and isinstance(image_info.get("images"), list)
-        and bool(image_info["images"])
-    ):
+    elif image_count:
         route, kind = "note", "image_note"
-    elif not isinstance(record.get("video"), dict):
+    elif not isinstance(video, dict):
         warning = f"作品 {work_id} 类型无法确认，未纳入导入选择"
     author = record.get("author")
     status = record.get("status")
@@ -103,10 +103,32 @@ def _work(record: dict[str, Any], folder_id: str | None) -> tuple[FavoriteWork |
         source_kind=kind,
         folder_ids=[folder_id] if folder_id else [],
         available=warning is None and not deleted,
+        duration_ms=(
+            _count(video.get("duration")) if kind == "video" and isinstance(video, dict) else None
+        ),
+        image_count=image_count if kind == "image_note" else None,
     ), warning
 
 
+def pause_reason(body: bytes) -> str | None:
+    """``captcha`` or ``rate_limit`` when a response body says so, whatever its status."""
+    try:
+        data = json.loads(body)
+        message = _text(data.get("status_msg")) if isinstance(data, dict) else ""
+    except (ValueError, UnicodeDecodeError):
+        message = body[:2000].decode("utf-8", "replace")
+    if re.search(r"验证码|安全验证|captcha", message, re.I):
+        return "captcha"
+    if re.search(r"访问频繁|操作频繁|限流|too many requests", message, re.I):
+        return "rate_limit"
+    return None
+
+
 def parse_favorite_page(response: RawFavoritePage) -> FavoriteApiPage:
+    if response.http_status == 429:
+        raise CollectionPausedError("rate_limit")
+    if response.http_status == 401:
+        raise BrowserAuthRequiredError("收藏接口要求重新登录抖音")
     if response.http_status != 200:
         raise ExternalToolError(f"收藏接口 HTTP 状态异常：{response.http_status}")
     try:
@@ -117,6 +139,10 @@ def parse_favorite_page(response: RawFavoritePage) -> FavoriteApiPage:
         raise ExternalToolError("收藏接口响应结构异常")
     status = data.get("status_code")
     message = _text(data.get("status_msg"))
+    if status != 0 and re.search(r"验证码|安全验证|captcha", message, re.I):
+        raise CollectionPausedError("captcha")
+    if status != 0 and re.search(r"访问频繁|操作频繁|限流|too many requests", message, re.I):
+        raise CollectionPausedError("rate_limit")
     # Code 8 is generic; only a known login code or an explicit message denies auth.
     if (type(status) is int and status == 2483) or (
         status != 0

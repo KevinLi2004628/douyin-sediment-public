@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .batch_capture import active_capture_jobs
-from .errors import JobCancelledError, JobStateError
+from .errors import ExternalToolError, JobCancelledError, JobStateError
+from .favorites_models import FavoriteInventory
 from .favorites_store import TERMINAL, FavoritesStore, eligible
+from .inbox import refresh_checklist
+from .inbox_render import ChecklistItem
 from .models import CaptureRequest, JobStatus
 
 if TYPE_CHECKING:
@@ -479,3 +484,30 @@ class FavoritesService:
                     ):
                         raise
             return self.refresh(job_id)
+
+
+def refresh_favorites(
+    inventory: FavoriteInventory, checklist: Path, now: datetime, *, lock_path: Path
+) -> None:
+    """Project a complete favorites inventory onto the Obsidian checklist."""
+    if not inventory.complete:
+        reason = "；".join(inventory.warnings[:3])
+        raise ExternalToolError("收藏清点未完成，暂不更新清单" + (f"：{reason}" if reason else ""))
+    items = []
+    for work in inventory.works:
+        image = work.source_kind == "image_note"
+        if image:
+            label = f"{work.image_count} 张图" if work.image_count is not None else "张数未知"
+        elif work.duration_ms is None:
+            label = "时长未知"
+        else:
+            minutes, seconds = divmod(work.duration_ms // 1000, 60)
+            hours, minutes = divmod(minutes, 60)
+            label = f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+        items.append(ChecklistItem(
+            work_id=work.work_id, title=work.title, author=work.author,
+            url=work.canonical_url,
+            media_label=label, image_post=image,
+            status="pending" if work.available else "unavailable",
+        ))
+    refresh_checklist(checklist, items, now, lock_path=lock_path)

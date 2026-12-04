@@ -4,10 +4,13 @@ import asyncio
 import fcntl
 import hashlib
 import mimetypes
+import os
 import re
 import shutil
+import stat
 import uuid
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -17,13 +20,17 @@ from zoneinfo import ZoneInfo
 from ..config import MediaSettings
 from ..errors import (
     BrowserAuthRequiredError,
+    CollectionPausedError,
     ExternalToolError,
+    ImportPreparationStopped,
     InvalidShareTextError,
     LivePhotoUnsupportedError,
     RegionRestrictedError,
     VideoUnavailableError,
 )
 from ..models import AuthCheckResult, SourceKind, VideoMetadata
+from .egress import install_browser_guard
+from .egress_proxy import browser_network, proxy_options
 from .image_download import ImageDownloadRejected, download_image_playwright
 
 IMAGE_EXTENSIONS = {
@@ -361,12 +368,34 @@ def _dom_text_metadata(
     return title, post_text, author, published_at
 
 
+def secure_profile_files(profile: Path) -> None:
+    """Restrict an owned profile after Chromium has closed its files."""
+    marker = profile / ".douyin-sediment-profile"
+    if profile.is_symlink() or marker.is_symlink() or not marker.is_file():
+        return
+    for root, _, files in os.walk(profile, followlinks=False):
+        directory = Path(root)
+        if not directory.is_symlink():
+            directory.chmod(0o700)
+        for name in files:
+            path = directory / name
+            if stat.S_ISREG(path.lstat().st_mode):
+                path.chmod(0o600, follow_symlinks=False)
+
+
 class PlaywrightImageNoteDownloader:
     """Collect static Douyin image works using an isolated persistent browser."""
 
-    def __init__(self, settings: MediaSettings, profile_dir: Path) -> None:
+    def __init__(
+        self,
+        settings: MediaSettings,
+        profile_dir: Path,
+        *,
+        before_navigation: Callable[[], None] | None = None,
+    ) -> None:
         self.settings = settings
         self.profile_dir = profile_dir
+        self._before_navigation = before_navigation
         # Chromium permits only one persistent context per profile directory.
         self._profile_lock = asyncio.Lock()
 
@@ -379,31 +408,51 @@ class PlaywrightImageNoteDownloader:
             try:
                 yield
             finally:
-                await asyncio.to_thread(_release_file_lock, lock_file)
+                try:
+                    await asyncio.to_thread(secure_profile_files, self.profile_dir)
+                finally:
+                    await asyncio.to_thread(_release_file_lock, lock_file)
 
     def _launch_options(self, *, headless: bool) -> dict[str, Any]:
-        options: dict[str, Any] = {
+        self._prepare_profile()
+        return {
             "user_data_dir": str(self.profile_dir),
             "headless": headless,
+            "service_workers": "block",
             "locale": "zh-CN",
             "viewport": {"width": 1440, "height": 1000},
         }
-        browser = self.settings.browser.lower()
-        if browser == "edge":
-            browser = "msedge"
-        channels = {
-            "chrome",
-            "chrome-beta",
-            "chrome-dev",
-            "chrome-canary",
-            "msedge",
-            "msedge-beta",
-            "msedge-dev",
-            "msedge-canary",
-        }
-        if browser in channels:
-            options["channel"] = browser
-        return options
+
+    def _prepare_profile(self) -> None:
+        profile = self.profile_dir
+        self._verify_profile_path()
+        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+        marker = profile / ".douyin-sediment-profile"
+        if marker.is_symlink():
+            raise ExternalToolError("专用浏览器目录标记无效")
+        if not marker.is_file():
+            if any(profile.iterdir()):
+                raise ExternalToolError("浏览器目录已有数据，请使用空白专用目录")
+            with marker.open("x"):
+                pass
+            marker.chmod(0o600)
+        profile.chmod(0o700)
+
+    def _verify_profile_path(self) -> None:
+        # macOS exposes /var and /tmp as aliases, so validate the dedicated
+        # directory and its immediate parent without rejecting system aliases.
+        if self.profile_dir.is_symlink() or self.profile_dir.parent.is_symlink():
+            raise ExternalToolError("专用浏览器目录不能使用符号链接")
+
+    async def logout(self) -> None:
+        async with self._locked_profile():
+            self._verify_profile_path()
+            if not self.profile_dir.exists():
+                return
+            marker = self.profile_dir / ".douyin-sediment-profile"
+            if marker.is_symlink() or not marker.is_file():
+                raise ExternalToolError("只允许清除工具初始化的专用浏览器目录")
+            await asyncio.to_thread(shutil.rmtree, self.profile_dir)
 
     async def authenticate(self, *, timeout_seconds: int = 600) -> None:
         async with self._locked_profile():
@@ -437,10 +486,11 @@ class PlaywrightImageNoteDownloader:
             )
 
         try:
-            async with async_playwright() as playwright:
+            async with async_playwright() as playwright, browser_network() as endpoint:
                 context = await playwright.chromium.launch_persistent_context(
-                    **self._launch_options(headless=True)
+                    **self._launch_options(headless=True), **proxy_options(endpoint)
                 )
+                await install_browser_guard(context)
                 page = context.pages[0] if context.pages else await context.new_page()
                 response = await page.goto(
                     "https://www.douyin.com/",
@@ -501,10 +551,11 @@ class PlaywrightImageNoteDownloader:
 
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         try:
-            async with async_playwright() as playwright:
+            async with async_playwright() as playwright, browser_network() as endpoint:
                 context = await playwright.chromium.launch_persistent_context(
-                    **self._launch_options(headless=False)
+                    **self._launch_options(headless=False), **proxy_options(endpoint)
                 )
+                await install_browser_guard(context)
                 page = context.pages[0] if context.pages else await context.new_page()
                 await page.goto("https://www.douyin.com/", wait_until="domcontentloaded")
                 deadline = asyncio.get_running_loop().time() + timeout_seconds
@@ -538,10 +589,11 @@ class PlaywrightImageNoteDownloader:
         async with self._locked_profile():
             self.profile_dir.mkdir(parents=True, exist_ok=True)
             try:
-                async with async_playwright() as playwright:
+                async with async_playwright() as playwright, browser_network() as endpoint:
                     context = await playwright.chromium.launch_persistent_context(
-                        **self._launch_options(headless=True)
+                        **self._launch_options(headless=True), **proxy_options(endpoint)
                     )
+                    await install_browser_guard(context)
                     try:
                         page = context.pages[0] if context.pages else await context.new_page()
                         detected: SourceKind | None = None
@@ -579,7 +631,12 @@ class PlaywrightImageNoteDownloader:
                         )
                     finally:
                         await context.close()
-            except (BrowserAuthRequiredError, VideoUnavailableError, InvalidShareTextError):
+            except (
+                BrowserAuthRequiredError,
+                CollectionPausedError,
+                VideoUnavailableError,
+                InvalidShareTextError,
+            ):
                 raise
             except Exception as exc:
                 raise ExternalToolError(
@@ -588,6 +645,8 @@ class PlaywrightImageNoteDownloader:
 
     async def download(self, url: str, work_id: str, target_dir: Path) -> VideoMetadata:
         async with self._locked_profile():
+            if self._before_navigation is not None:
+                self._before_navigation()
             return await self._download_locked(url, work_id, target_dir)
 
     async def _download_locked(self, url: str, work_id: str, target_dir: Path) -> VideoMetadata:
@@ -598,74 +657,117 @@ class PlaywrightImageNoteDownloader:
 
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         payloads: list[Any] = []
+        # Any HTTP 429 seen by the page pauses the batch before an image is fetched.
+        rate_limited: list[str] = []
         try:
-            async with async_playwright() as playwright:
+            async with AsyncExitStack() as browser:
+                playwright = await browser.enter_async_context(async_playwright())
+                endpoint = await browser.enter_async_context(browser_network())
                 context = await playwright.chromium.launch_persistent_context(
-                    **self._launch_options(headless=True)
+                    **self._launch_options(headless=True), **proxy_options(endpoint)
                 )
-                try:
-                    page = context.pages[0] if context.pages else await context.new_page()
+                browser.push_async_callback(context.close)
+                await install_browser_guard(context)
+                page = context.pages[0] if context.pages else await context.new_page()
 
-                    async def capture_response(response: Any) -> None:
-                        lowered = response.url.lower()
-                        if not any(token in lowered for token in ("aweme", "detail", "note")):
-                            return
-                        if "json" not in response.headers.get("content-type", "").lower():
-                            return
-                        try:
-                            payloads.append(await response.json())
-                        except Exception:
-                            return
+                async def read_payload(response: Any) -> None:
+                    try:
+                        payloads.append(await response.json())
+                    except Exception:
+                        return
 
-                    page.on("response", capture_response)
-                    response = await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-                    for _ in range(20):
-                        if any(
-                            _find_aweme_detail(payload, expected_work_id=work_id)
-                            for payload in payloads
-                        ):
+                def capture_response(response: Any) -> Awaitable[None] | None:
+                    # Playwright queues async listeners. Record a 429 during dispatch,
+                    # before a concurrent image request can follow its next redirect.
+                    if response.status == 429:
+                        rate_limited.append(response.url)
+                        return None
+                    lowered = response.url.lower()
+                    if not any(token in lowered for token in ("aweme", "detail", "note")):
+                        return None
+                    if "json" not in response.headers.get("content-type", "").lower():
+                        return None
+                    return read_payload(response)
+
+                page.on("response", capture_response)
+                if self._before_navigation is not None:
+                    self._before_navigation()
+                response = await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                if response is not None and response.status == 429:
+                    raise CollectionPausedError("rate_limit")
+                for _ in range(20):
+                    if rate_limited or any(
+                        _find_aweme_detail(payload, expected_work_id=work_id)
+                        for payload in payloads
+                    ):
+                        break
+                    await page.wait_for_timeout(500)
+                if rate_limited:
+                    raise CollectionPausedError("rate_limit")
+                body_text = (await page.locator("body").inner_text(timeout=10_000))[:20_000]
+
+                metadata: VideoMetadata | None = None
+                image_urls: list[str] = []
+                for payload in payloads:
+                    if detail := _find_aweme_detail(payload, expected_work_id=work_id):
+                        metadata, image_urls = _metadata_from_aweme(
+                            detail, url=url, work_id=work_id
+                        )
+                        if image_urls:
                             break
-                        await page.wait_for_timeout(500)
-                    body_text = (await page.locator("body").inner_text(timeout=10_000))[:20_000]
 
-                    metadata: VideoMetadata | None = None
-                    image_urls: list[str] = []
-                    for payload in payloads:
-                        if detail := _find_aweme_detail(payload, expected_work_id=work_id):
-                            metadata, image_urls = _metadata_from_aweme(
-                                detail, url=url, work_id=work_id
-                            )
-                            if image_urls:
-                                break
+                if rate_limited:
+                    raise CollectionPausedError("rate_limit")
+                if not image_urls:
+                    metadata, image_urls = await self._from_dom(page, url=url, work_id=work_id)
 
-                    if not image_urls:
-                        metadata, image_urls = await self._from_dom(page, url=url, work_id=work_id)
+                # A 429 that arrived while the page was being read must win over
+                # the login/unavailable guesses below.
+                if rate_limited:
+                    raise CollectionPausedError("rate_limit")
+                if not image_urls:
+                    self._raise_page_error(
+                        body_text, response.status if response else None, page.url
+                    )
 
-                    if not image_urls:
-                        self._raise_page_error(
-                            body_text, response.status if response else None, page.url
-                        )
-
-                    image_paths = await self._download_images(context, image_urls, target_dir)
-                    if metadata is None:
-                        metadata = VideoMetadata(
-                            video_id=work_id,
-                            original_url=url,
-                            canonical_url=f"https://www.douyin.com/note/{work_id}",
-                            title="抖音图文作品",
-                            source_kind=SourceKind.IMAGE_NOTE,
-                        )
-                    metadata.image_paths = [str(path) for path in image_paths]
-                    metadata.thumbnail_path = str(image_paths[0])
-                    metadata.thumbnail_kind = "image_note_first_image"
-                    return metadata
-                finally:
-                    await context.close()
-        except (BrowserAuthRequiredError, LivePhotoUnsupportedError, RegionRestrictedError):
+                image_paths = await self._download_images(
+                    context,
+                    image_urls,
+                    target_dir,
+                    rate_limited=rate_limited,
+                    close_browser=browser.aclose,
+                )
+                if metadata is None:
+                    metadata = VideoMetadata(
+                        video_id=work_id,
+                        original_url=url,
+                        canonical_url=f"https://www.douyin.com/note/{work_id}",
+                        title="抖音图文作品",
+                        source_kind=SourceKind.IMAGE_NOTE,
+                    )
+                metadata.image_paths = [str(path) for path in image_paths]
+                metadata.thumbnail_path = str(image_paths[0])
+                metadata.thumbnail_kind = "image_note_first_image"
+                return metadata
+        except ImportPreparationStopped:
+            raise
+        except (
+            BrowserAuthRequiredError,
+            CollectionPausedError,
+            LivePhotoUnsupportedError,
+            RegionRestrictedError,
+        ):
+            # A 429 from the page or an image must pause the batch.
+            if rate_limited:
+                raise CollectionPausedError("rate_limit") from None
             raise
         except VideoUnavailableError:
+            if rate_limited:
+                raise CollectionPausedError("rate_limit") from None
             raise
         except Exception as exc:
+            if rate_limited:
+                raise CollectionPausedError("rate_limit") from exc
             lowered = str(exc).lower()
             if "executable doesn't exist" in lowered or "browser executable" in lowered:
                 raise ExternalToolError(
@@ -772,7 +874,16 @@ class PlaywrightImageNoteDownloader:
             "无法取得图文图片，可能需要登录；请运行 douyin-wiki auth douyin"
         )
 
-    async def _download_images(self, context: Any, urls: list[str], target_dir: Path) -> list[Path]:
+    async def _download_images(
+        self,
+        context: Any,
+        urls: list[str],
+        target_dir: Path,
+        *,
+        rate_limited: list[str] | None = None,
+        close_browser: Callable[[], Awaitable[None]] | None = None,
+    ) -> list[Path]:
+        """Fetch images one by one; stop as soon as the page has seen any 429."""
         staging = target_dir.parent / f".{target_dir.name}.staging-{uuid.uuid4().hex}"
         staging.mkdir(parents=True, exist_ok=False)
         staged: list[Path] = []
@@ -785,6 +896,7 @@ class PlaywrightImageNoteDownloader:
                         url,
                         timeout_ms=60_000,
                         headers={"Referer": "https://www.douyin.com/"},
+                        rate_limited=rate_limited,
                     )
                 except ImageDownloadRejected as exc:
                     if exc.reason == "http_status":
@@ -795,6 +907,10 @@ class PlaywrightImageNoteDownloader:
                     if exc.reason == "transport":
                         raise ExternalToolError(f"第 {request_index} 张图片下载失败") from exc
                     raise ExternalToolError(f"第 {request_index} 张图片返回了无效内容") from exc
+                # The page keeps loading while images download; a 429 seen meanwhile
+                # stops the batch before the next image and before reporting success.
+                if rate_limited:
+                    raise CollectionPausedError("rate_limit")
                 digest = hashlib.sha256(content).hexdigest()
                 if digest in seen_content:
                     continue
@@ -804,6 +920,11 @@ class PlaywrightImageNoteDownloader:
                 path.write_bytes(content)
                 staged.append(path)
 
+            # A page response can still arrive while the browser is closing.
+            if close_browser is not None:
+                await close_browser()
+            if rate_limited:
+                raise CollectionPausedError("rate_limit")
             target_dir.mkdir(parents=True, exist_ok=True)
             final_paths: list[Path] = []
             for staged_path in staged:

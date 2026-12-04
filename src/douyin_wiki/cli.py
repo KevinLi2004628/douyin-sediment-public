@@ -366,6 +366,12 @@ def auth_video(
     _print(asyncio.run(_service(config_path).authenticate_video()))
 
 
+@auth_app.command("logout")
+def auth_logout(config_path: Annotated[Path | None, typer.Option()] = None) -> None:
+    asyncio.run(_service(config_path).logout_douyin())
+    _print({"status": "专用浏览器会话已清除"})
+
+
 @auth_app.command("status")
 def auth_status(
     video_url: Annotated[

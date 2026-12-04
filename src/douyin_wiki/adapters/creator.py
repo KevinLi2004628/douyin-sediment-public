@@ -5,7 +5,6 @@ import fcntl
 import hashlib
 import json
 import mimetypes
-import subprocess
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,9 +25,10 @@ from ..models import (
     CreatorProfile,
     SourceKind,
 )
+from .egress import install_browser_guard
+from .egress_proxy import browser_network, proxy_options
 from .image_download import ImageDownloadRejected, download_image_playwright
 from .image_note import _page_auth_blocked, _usable_auth_cookies
-from .media import preferred_yt_dlp_cookie_spec
 from .share import DouyinShareResolver, extract_creator_sec_uid, extract_douyin_url
 
 
@@ -236,10 +236,11 @@ class DouyinCreatorAdapter:
             )
         async with self._locked_profile():
             try:
-                async with async_playwright() as playwright:
+                async with async_playwright() as playwright, browser_network() as endpoint:
                     context = await playwright.chromium.launch_persistent_context(
-                        **self._launch_options(headless=True)
+                        **self._launch_options(headless=True), **proxy_options(endpoint)
                     )
+                    await install_browser_guard(context)
                     page = context.pages[0] if context.pages else await context.new_page()
                     response = await page.goto(
                         "https://www.douyin.com/", wait_until="domcontentloaded", timeout=60_000
@@ -303,10 +304,15 @@ class DouyinCreatorAdapter:
 
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         target_dir.mkdir(parents=True, exist_ok=True)
-        async with self._locked_profile(), async_playwright() as playwright:
+        async with (
+            self._locked_profile(),
+            async_playwright() as playwright,
+            browser_network() as endpoint,
+        ):
             context = await playwright.chromium.launch_persistent_context(
-                **self._launch_options(headless=True)
+                **self._launch_options(headless=True), **proxy_options(endpoint)
             )
+            await install_browser_guard(context)
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
                 cookies = await context.cookies("https://www.douyin.com/")
@@ -318,8 +324,6 @@ class DouyinCreatorAdapter:
 
                 if sec_uid is None and work_url and work_id:
                     sec_uid = await self._creator_from_work(page, work_url, work_id)
-                    if sec_uid is None:
-                        sec_uid = await asyncio.to_thread(self._yt_dlp_creator_sec_uid, work_url)
                     if sec_uid is None:
                         raise VideoUnavailableError("无法从该作品识别稳定的博主主页")
 
@@ -359,32 +363,6 @@ class DouyinCreatorAdapter:
                     if sec_uid := extract_creator_sec_uid(candidate):
                         return sec_uid
         return None
-
-    def _yt_dlp_creator_sec_uid(self, url: str) -> str | None:
-        browser, _, _ = preferred_yt_dlp_cookie_spec(self.profile_dir, self.settings)
-        try:
-            result = subprocess.run(
-                [
-                    "yt-dlp",
-                    "--no-playlist",
-                    "--cookies-from-browser",
-                    browser,
-                    "--simulate",
-                    "--no-warnings",
-                    "--print",
-                    "%(channel_url)s",
-                    url,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            return None
-        if result.returncode:
-            return None
-        return extract_creator_sec_uid(result.stdout.strip())
 
     async def _inventory_profile(
         self,

@@ -225,17 +225,29 @@ async def test_non_retryable_errors_are_not_retried(browser_fixture, status, bod
     assert len(calls) == 1
 
 
-async def test_retryable_status_has_only_two_retries(browser_fixture, monkeypatch):
+async def test_server_error_status_has_only_two_retries(browser_fixture, monkeypatch):
     page, calls, state = browser_fixture
     api = client(page)
     module = importlib.import_module("douyin_wiki.adapters.favorites_browser")
     monkeypatch.setattr(module, "_BACKOFF", (0.001, 0.002))
-    state["status"] = 429
+    state["status"] = 503
     async with api:
         await page.goto(ORIGIN)
         with pytest.raises(ExternalToolError):
             await api.read_page(resource="directory")
     assert len(calls) == 3
+
+
+async def test_rate_limit_status_pauses_without_retrying(browser_fixture):
+    from douyin_wiki.errors import CollectionPausedError
+
+    page, calls, state = browser_fixture
+    state["status"] = 429
+    async with client(page) as api:
+        await page.goto(ORIGIN)
+        with pytest.raises(CollectionPausedError):
+            await api.read_page(resource="directory")
+    assert len(calls) == 1
 
 
 async def test_total_budget_includes_retries(browser_fixture, monkeypatch):

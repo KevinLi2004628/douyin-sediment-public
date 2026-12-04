@@ -14,10 +14,13 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from ..errors import CollectionPausedError
+from . import egress
+
 TRUSTED_IMAGE_ROOTS = ("douyinpic.com", "byteimg.com", "pstatp.com")
 MAX_IMAGE_REDIRECTS = 5
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_DEFAULT_PORTS = {"http": 80, "https": 443}
+_DEFAULT_PORTS = {"https": 443}  # HTTPS only
 _LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _IMAGE_SUBTYPE_RE = re.compile(r"[a-z0-9][a-z0-9.+-]*")
 
@@ -38,7 +41,20 @@ class _ImagePayload:
 
 
 def validate_image_url(url: str) -> str:
-    """Return ``url`` when it may be requested. The query string is unchanged."""
+    """Return ``url`` when it may be requested. The query string is unchanged.
+
+    Every decision is counted in the egress ledger by hostname only.
+    """
+    try:
+        checked = _validate_image_url(url)
+    except ImageDownloadRejected:
+        egress.ledger.record(url if isinstance(url, str) else "", False, "image")
+        raise
+    egress.ledger.record(checked, True, "image")
+    return checked
+
+
+def _validate_image_url(url: str) -> str:
     if not isinstance(url, str) or _ambiguous(url):
         raise ImageDownloadRejected("rejected_url")
     try:
@@ -80,7 +96,9 @@ def download_image_httpx(
     """Download one image with httpx. Redirects are followed only after each hop is checked."""
     current = validate_image_url(url)
     seen: set[str] = set()
-    with httpx.Client(follow_redirects=False, timeout=timeout, headers=dict(headers)) as client:
+    with httpx.Client(
+        follow_redirects=False, timeout=timeout, headers=dict(headers), trust_env=False
+    ) as client:
         for hop in range(MAX_IMAGE_REDIRECTS + 1):
             if current in seen:
                 raise ImageDownloadRejected("redirect_loop")
@@ -103,11 +121,14 @@ async def download_image_playwright(
     *,
     timeout_ms: float,
     headers: Mapping[str, str],
+    rate_limited: list[str] | None = None,
 ) -> tuple[bytes, str]:
     """Download one image through a Playwright API request context."""
     current = validate_image_url(url)
     seen: set[str] = set()
     for hop in range(MAX_IMAGE_REDIRECTS + 1):
+        if rate_limited:
+            raise CollectionPausedError("rate_limit")
         if current in seen:
             raise ImageDownloadRejected("redirect_loop")
         seen.add(current)
@@ -124,7 +145,7 @@ async def download_image_playwright(
             raise ImageDownloadRejected("transport") from None
         try:
             outcome = await _classify_playwright(response, current=current, hop=hop)
-        except ImageDownloadRejected:
+        except (ImageDownloadRejected, CollectionPausedError):
             raise
         except Exception:
             raise ImageDownloadRejected("transport") from None
@@ -188,6 +209,8 @@ def _classify(
         if _ambiguous(location):
             raise ImageDownloadRejected("rejected_url")
         return validate_image_url(urljoin(current, location))
+    if status == 429:
+        raise CollectionPausedError("rate_limit")  # never fall through to the next image
     if status < 200 or status >= 300:
         raise ImageDownloadRejected("http_status", status=status)
     if image_media_type(content_type) is None:

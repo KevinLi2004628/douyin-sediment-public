@@ -23,6 +23,8 @@ class FavoriteWork(BaseModel):
     source_kind: Literal["video", "image_note", "article"] = "video"
     folder_ids: list[str] = Field(default_factory=list)
     available: bool = True
+    duration_ms: int | None = Field(default=None, ge=0)
+    image_count: int | None = Field(default=None, ge=0)
 
     @field_validator("work_id")
     @classmethod

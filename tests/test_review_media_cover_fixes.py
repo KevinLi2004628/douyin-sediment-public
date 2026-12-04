@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import subprocess
 import threading
 from pathlib import Path
 
@@ -11,6 +9,7 @@ import pytest
 
 from douyin_wiki.adapters.media import (
     CapturedCdnMedia,
+    CdnCaptureOutcome,
     YtDlpDownloader,
     _info_from_aweme_detail,
     download_preferred_cover,
@@ -34,20 +33,21 @@ def cover_download(monkeypatch, tmp_path):
     downloader = YtDlpDownloader(MediaSettings(), tmp_path / "browser")
 
     async def captured(_url):
-        return CapturedCdnMedia(
-            video_url="https://example.test/video.mp4",
-            audio_url=None,
-            page_title="测试作品",
-            info=_info_from_aweme_detail(detail),
+        return CdnCaptureOutcome(
+            media=CapturedCdnMedia(
+                video_url="https://www.douyinvod.com/video.mp4",
+                audio_url=None,
+                page_title="测试作品",
+                info=_info_from_aweme_detail(detail),
+            )
         )
 
-    def run(command, **kwargs):
-        output = command[command.index("--output") + 1].replace("%(ext)s", "mp4")
-        Path(output).write_bytes(b"video")
-        return subprocess.CompletedProcess(command, 0, "", "")
+    async def direct(_url, target, _media_type):
+        target.write_bytes(b"video")
 
-    monkeypatch.setattr(downloader, "_capture_cdn_url", captured)
-    monkeypatch.setattr("douyin_wiki.adapters.media._run", run)
+    # The fork downloads direct media itself, so stub that step and the browser capture.
+    monkeypatch.setattr(downloader, "_capture_cdn_outcome", captured)
+    monkeypatch.setattr(downloader, "_download_direct", direct)
     return downloader, detail, urls
 
 
@@ -232,17 +232,6 @@ PAGE_URL = "https://www.douyin.com/video/1234567890123"
 VIDEO_ID = "1234567890123"
 
 
-def _assert_thumbnail_download_disabled(command):
-    assert "--no-write-thumbnail" in command
-    assert "--no-embed-thumbnail" in command
-    assert command[command.index("--convert-thumbnails") + 1] == "none"
-    assert "--write-thumbnail" not in command
-    assert "--embed-thumbnail" not in command
-    assert "--write-info-json" in command
-    assert "--cookies-from-browser" in command
-    assert command[command.index("--output") + 1].endswith("original.%(ext)s")
-
-
 def _image_names(directory: Path) -> list[str]:
     suffixes = {".jpg", ".jpeg", ".png", ".webp"}
     return sorted(
@@ -250,13 +239,14 @@ def _image_names(directory: Path) -> list[str]:
     )
 
 
-@pytest.mark.parametrize("path", ["metadata", "page"])
+# The yt-dlp page fallback (and its thumbnail flags) was removed from this fork, so the
+# old command-flag assertions are retired. What still matters is that covers come only
+# from approved hosts and that an off-site redirect is refused.
 @pytest.mark.parametrize("thumbnail", ["cover", "rejected", "redirect"])
-async def test_yt_dlp_thumbnail_flags_leave_cover_download_to_the_helper(
-    monkeypatch, tmp_path, path, thumbnail
+async def test_cover_download_stays_on_approved_hosts_and_redirects(
+    monkeypatch, tmp_path, thumbnail
 ):
     downloader = YtDlpDownloader(MediaSettings(), tmp_path / "browser")
-    commands = []
     requested = []
     cover_url = (
         "https://example.test/original.jpg" if thumbnail == "rejected" else COVER_URL
@@ -270,33 +260,17 @@ async def test_yt_dlp_thumbnail_flags_leave_cover_download_to_the_helper(
     }
 
     async def captured(_url):
-        if path == "page":
-            return None
-        return CapturedCdnMedia(
-            video_url="https://cdn.douyinvod.com/media-video.mp4",
-            audio_url=None,
-            page_title="测试作品",
-            info={
-                "title": "测试作品",
-                "description": "简介",
-                "channel": "作者",
-                "creator_sec_uid": "MS4wLjABAAAAtest",
-                "channel_url": "https://www.douyin.com/user/MS4wLjABAAAAtest",
-            },
+        return CdnCaptureOutcome(
+            media=CapturedCdnMedia(
+                video_url="https://cdn.douyinvod.com/media-video.mp4",
+                audio_url=None,
+                page_title="测试作品",
+                info={**info, "creator_sec_uid": "MS4wLjABAAAAtest"},
+            )
         )
 
-    def run(command, **kwargs):
-        commands.append(list(command))
-        if "--write-thumbnail" in command:
-            (tmp_path / "original.jpg").write_bytes(b"uncontrolled")
-        if "--skip-download" in command or "--write-info-json" in command:
-            (tmp_path / "original.info.json").write_text(
-                json.dumps(info), encoding="utf-8"
-            )
-        if "--skip-download" not in command:
-            output = command[command.index("--output") + 1].replace("%(ext)s", "mp4")
-            Path(output).write_bytes(b"video")
-        return subprocess.CompletedProcess(command, 0, "", "")
+    async def direct(_url, target, _media_type):
+        target.write_bytes(b"video")
 
     def get(url):
         requested.append(url)
@@ -308,21 +282,11 @@ async def test_yt_dlp_thumbnail_flags_leave_cover_download_to_the_helper(
             )
         return cover_response(url)
 
-    monkeypatch.setattr(downloader, "_capture_cdn_url", captured)
-    monkeypatch.setattr("douyin_wiki.adapters.media._run", run)
+    monkeypatch.setattr(downloader, "_capture_cdn_outcome", captured)
+    monkeypatch.setattr(downloader, "_download_direct", direct)
     install_cover_client(monkeypatch, get)
     metadata = await downloader.download(PAGE_URL, VIDEO_ID, tmp_path)
 
-    if path == "metadata":
-        assert [command for command in commands if "--skip-download" in command]
-        _assert_thumbnail_download_disabled(
-            next(command for command in commands if "--skip-download" in command)
-        )
-    else:
-        assert len(commands) == 1
-        _assert_thumbnail_download_disabled(commands[0])
-        assert "--merge-output-format" in commands[0]
-        assert "--skip-download" not in commands[0]
     assert _image_names(tmp_path) == []
     if thumbnail == "cover":
         assert requested == [COVER_URL]

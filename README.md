@@ -1,206 +1,81 @@
-<div align="center">
+# 抖音沉淀工具
 
-<img src="docs/images/banner.png" alt="抖库 Dou-wiki" width="100%">
+> **English summary.** A personal-study fork of [Dou-wiki](https://github.com/WYgao29/Dou-wiki) (MIT, © 2026 WYgao29). It lets you tick videos in *your own* Douyin favorites from an Obsidian checklist, then transcribes them locally and writes one source note per video into your Obsidian vault, with batch undo. It only processes content you saved yourself, never bypasses captchas or rate limits (it pauses and hands control back to you), and restricts network access to an explicit domain allowlist. Use it at your own risk and follow Douyin's terms of service and copyright law. The rest of this README is in Chinese.
 
-**English** · [简体中文](README.zh-CN.md)
+把你在抖音收藏里**亲自勾选**的视频，在本机转写、整理成来源笔记，写进你自己的 Obsidian Vault。
 
-**A local Douyin knowledge base for AI agents.**<br>
-Turn Douyin videos and image notes into searchable, source-linked Obsidian Markdown on your Mac — driven by your agent over MCP.
+## 来源与许可
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13-blue.svg)](pyproject.toml)
-[![MCP](https://img.shields.io/badge/MCP-STDIO%20server-8A2BE2.svg)](docs/gateway-agents.md)
-[![Platform](https://img.shields.io/badge/platform-macOS%20·%20Apple%20Silicon-lightgrey.svg)](#requirements)
-[![Last commit](https://img.shields.io/github/last-commit/WYgao29/Dou-wiki.svg)](https://github.com/WYgao29/Dou-wiki/commits/main)
+- 本项目基于 [Dou-wiki](https://github.com/WYgao29/Dou-wiki)（作者 WYgao29）改造，沿用它的采集、转写和 MCP 基础能力。
+- 许可证为 MIT，`LICENSE` 原样保留，其中包括原作者的版权声明 `Copyright (c) 2026 WYgao29`。
+- 上游原来的功能、文档（`docs/`）和脚本（`scripts/`）保持原样，使用方法见 [Dou-wiki 的 README](https://github.com/WYgao29/Dou-wiki#readme)。
 
-<img src="docs/images/web-library.png" alt="Local Web UI: library view" width="100%">
+## ⚠️ 使用声明
 
-</div>
+- **仅用于个人学习和笔记整理。** 工具只处理你登录的抖音账号里**你自己收藏**的作品，而且必须由你在清单里逐条勾选后才会处理。
+- **请遵守《抖音用户服务协议》和相关版权法律。** 转写和整理出的内容只供你个人使用，不要公开传播或用于商业用途。使用本工具产生的风险由你自行承担。
+- **不提供绕过验证码、滑块或频率限制的能力。** 遇到登录过期、验证或 429 时，工具会立即暂停整批任务，等你在手机上处理好再继续，不会自动重试。
+- 本项目和抖音、字节跳动没有任何关系。
 
-## Contents
+## 和上游的区别
 
-[Why](#why) · [Features](#features) · [How it works](#how-it-works) · [Quickstart](#quickstart) · [Agent integration](#use-it-from-your-agent) · [Screenshots](#screenshots) · [FAQ](#faq) · [Roadmap](#roadmap) · [Contributing](#contributing) · [License](#license)
+| 功能 | 说明 |
+|---|---|
+| 勾选清单 | 读取收藏，生成 Obsidian 待选清单。你勾选后，工具才会导入。已有的行和你写的备注不会被覆盖 |
+| 批次导入 | 一批里逐条下载、转写和提交，每两条之间随机间隔。中断后可以继续 |
+| 只写来源笔记 | 每个作品写一篇来源笔记。主题整合由你另行发起，程序没有写概念目录的代码路径 |
+| 批次撤销 | 先预览撤销范围，确认后把笔记和附件移到 Vault 的 `.trash/`，可以恢复 |
+| 出站域名白名单 | 专用浏览器和下载只能访问白名单里的域名，访问记录写进日志 |
+| Vault 保护 | 列在保护名单里的 Vault 不会被写入。状态库、临时媒体和浏览器配置都必须放在 Vault 外 |
 
-## Why
+## 默认目录结构
 
-Short videos carry a lot of useful knowledge — tutorials, explanations, recommendations — but it stays locked inside a feed: hard to search, hard to cite, and gone when you need it. Pasting a link into a chat model doesn't help: the model can't watch the video, and nothing is kept.
+工具默认按下面的结构读写 Vault（目前还不能配置）：
 
-抖库 Dou-wiki does the heavy media work **locally** (download, speech recognition, OCR), then hands only the text to the model your agent is *already* using, to correct and analyze it. The result is a durable knowledge base you own, where every point links back to the original work with a timestamp or image number.
-
-## Features
-
-| | Feature | Details |
-|---|---|---|
-| 🤖 | **Agent-first MCP server** | `douyin-wiki-mcp` over STDIO: `capture_douyin`, `capture_douyin_creator`, `capture_douyin_collection`, `get_job`, `get_analysis_context`, `submit_transcript_correction`, `submit_gateway_analysis`, `search_knowledge`, `get_entry`, `list_job_events`, and more. |
-| 🔗 | **Capture from share text** | Extracts the short link from a pasted Douyin share message and detects video vs. image note. |
-| 👤 | **Creators, collections, favorites** | Inventory a creator's public works, a full paginated collection, or your favorites; pick what to import; durable, resumable batch jobs. |
-| 🎙️ | **Local transcription & OCR** | Qwen3-ASR + Silero VAD + Qwen3 ForcedAligner on Apple Silicon (MLX); OCR via RapidOCR or macOS Vision. Pinned model revisions, safetensors only, no remote code. |
-| 🧠 | **Gateway analysis, no API keys** | The worker pauses after transcription; your agent's own model corrects the transcript and submits a structured analysis. The video is never uploaded to the model. |
-| 📝 | **Obsidian output** | Immutable `raw/` records, one-screen `wiki/sources/` pages, concept/entity wikilinks, content-type cards, and a chapter-by-chapter timeline for videos, with cover images. |
-| 🔍 | **Evidence search** | SQLite FTS5 + optional local embeddings (`BAAI/bge-small-zh-v1.5`, falls back to character n-grams); results carry source links and timestamps / image numbers. |
-| 🖥️ | **Local Web UI** | Bound to `127.0.0.1`: library, reader, keyframe gallery, keyword / semantic search, tags, imports and jobs. |
-| 🧹 | **Maintenance** | Weekly stale-content and orphan-page checks, media retention policies, optional macOS Reminders. |
-
-## How it works
-
-```mermaid
-flowchart LR
-  U[User shares a Douyin link<br/>+ notes] --> A[AI agent<br/>OpenClaw · Hermes · …]
-  A -- capture_douyin --> M[Dou-wiki MCP server]
-  M --> W[Local worker]
-  W --> D[Playwright profile + yt-dlp<br/>download media]
-  D --> T[ffmpeg · Qwen3-ASR · VAD · aligner<br/>RapidOCR / Vision]
-  T -- transcript & OCR text only --> A
-  A -- submit_transcript_correction<br/>submit_gateway_analysis --> M
-  M --> V[(Obsidian Vault<br/>raw/ · wiki/sources/)]
-  M --> S[(SQLite FTS5<br/>+ embeddings)]
-  A -- search_knowledge --> S
+```text
+<Vault>/
+├── 00 收件箱/抖音待选清单.md        # 勾选清单
+├── 05 知识库/10-原始资料/抖音/      # 来源笔记
+├── 05 知识库/20-主题研究/           # 只读取文件名，用来填写 topics
+└── .trash/                         # 撤销时移入
 ```
 
-The MCP server and worker run on your Mac. Only text (transcript, OCR, page text) goes to the agent's model; every result is written to your Vault and indexed for search.
+## 安装
 
-## Quickstart
-
-### Requirements
-
-- macOS, Apple Silicon for Qwen3-ASR (the `mlx` / `qwen3` extras)
-- Python 3.12–3.13, [`uv`](https://github.com/astral-sh/uv), `ffmpeg`
-- Obsidian (recommended for reading the Vault)
-
-### Install (development)
-
-The project is now **抖库 Dou-wiki**. The Python package, `douyin-wiki` / `douyin-wiki-mcp` commands, MCP server name, configuration paths and environment variables keep their existing identifiers. The explicit clone directory below preserves the existing setup commands.
+环境要求：macOS（转写需要 Apple Silicon）、Python 3.12–3.13、[`uv`](https://github.com/astral-sh/uv)、`ffmpeg`。
 
 ```bash
-git clone https://github.com/WYgao29/Dou-wiki.git douyin-wiki
-cd douyin-wiki
-uv sync --locked --extra dev --extra embeddings --extra asr --extra ocr --extra mlx
+git clone <本仓库地址> douyin-sediment
+cd douyin-sediment
+uv sync --locked --extra dev --extra asr --extra ocr --extra mlx
 uv run --no-sync python -m playwright install chromium
-uv run --no-sync douyin-wiki init      # interactive: create a new Vault or attach an existing one
-uv run --no-sync douyin-wiki doctor    # checks dependencies, models, browser and Vault
 ```
 
-`init` creates only missing folders and templates and never overwrites existing notes or Obsidian settings. For unattended setup: `douyin-wiki init --vault /absolute/path/to/抖库`.
+语音模型的下载方法和上游相同，见 [Dou-wiki 的安装说明](https://github.com/WYgao29/Dou-wiki#quickstart)。
 
-Download the pinned speech models once; transcription itself then stays offline:
+## 使用
 
-```bash
-uv run --no-sync hf download mlx-community/Qwen3-ASR-1.7B-bf16 --revision e1f6c266914abc5a46e8756e02580f834a6cf8a7 --include '*.safetensors' --include '*.json' --include '*.txt'
-uv run --no-sync hf download mlx-community/silero-vad --revision 7bc17f22d3c0451bd3a6cd71e759b009271ff49a --include '*.safetensors' --include '*.json' --include '*.txt'
-uv run --no-sync hf download mlx-community/Qwen3-ForcedAligner-0.6B-8bit --revision 0e1a68e91d815300c7c9754b2a7639378b23db15 --include '*.safetensors' --include '*.json' --include '*.txt'
-```
+1. **准备一个测试 Vault**，先在测试 Vault 里试用，确认没问题再用于正式 Vault。
+2. **设置环境变量**（下面的路径都换成你自己的绝对路径）：
 
-Optional embeddings: `hf download BAAI/bge-small-zh-v1.5`. Set `HF_ENDPOINT` if you need a mirror.
+   | 变量 | 用途 |
+   |---|---|
+   | `DOUYIN_WIKI_CONFIG` | 配置文件（`config.toml`，其中的 `vault_path` 指向目标 Vault） |
+   | `DOUYIN_SEDIMENT_STATE` | 状态目录，必须在 Vault 外 |
+   | `DOUYIN_WIKI_BROWSER_PROFILE` | 专用浏览器配置目录，必须在 Vault 外 |
+   | `DOUYIN_SEDIMENT_PROTECTED_VAULTS` | 禁止写入的 Vault 路径列表 |
+   | `DOUYIN_SEDIMENT_ALLOWED_TARGET` | 可选：允许写入的那一个受保护 Vault |
+   | `DOUYIN_SEDIMENT_INVENTORY_LIMIT` | 每次最多读取多少条收藏（默认 100） |
 
-### Run
+3. **扫码登录**：`uv run python -m douyin_wiki.sediment_auth login`（退出登录用 `logout`）。
+4. **把 MCP 服务接入你的 AI 助手**（stdio 方式）：命令是 `<仓库>/.venv/bin/python -m douyin_wiki.sediment_mcp`，上面的环境变量写进 MCP 配置的 env。服务提供 8 个工具：`refresh_favorites`、`start_selected_batch`、`get_import_batch`、`get_import_context`、`resume_import_batch`、`submit_import_source`、`prepare_batch_undo`、`undo_batch`。建议把 `undo_batch` 设成每次都需要你手动批准。
+5. **日常流程**：让助手刷新收藏 → 你在 Obsidian 清单里勾选 → 让助手开始导入并逐条提交 → 检查批次报告；不满意可以整批撤销。
 
-```bash
-uv run --no-sync douyin-wiki auth douyin              # sign in once in the dedicated browser profile
-uv run --no-sync douyin-wiki worker run --forever     # or: douyin-wiki service install
-uv run --no-sync douyin-wiki web open                 # optional local Web UI
-```
+## 开发
 
-### Default locations
+- 开发约定见 [AGENTS.md](AGENTS.md)。
+- 运行测试：`uv run pytest`。Chromium 相关测试需要先安装 Playwright 的 Chromium。
 
-| What | Path |
-|---|---|
-| Config | `~/Library/Application Support/douyin-wiki/config.toml` |
-| Vault | `~/Documents/Obsidian/抖库` (existing Vaults are not renamed or moved) |
-| State DB | `<Vault>/.douyin-wiki/state.sqlite3` |
-| Browser profile | `~/Library/Application Support/douyin-wiki/browser-profile/` |
+## 许可证
 
-<details>
-<summary><b>Production install (wheel in a separate runtime, mirror-friendly)</b></summary>
-
-Production runs from a built wheel installed into a runtime outside the repo; the worker, maintenance, Web UI and MCP should all share it. To install through a mirror while keeping locked versions and hashes:
-
-```bash
-uv export --locked --no-dev --extra asr --extra ocr --extra embeddings --no-emit-project --output-file /absolute/path/douyin-requirements.txt
-uv venv /absolute/path/douyin-runtime
-uv pip install --python /absolute/path/douyin-runtime/bin/python --require-hashes --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r /absolute/path/douyin-requirements.txt
-uv pip install --python /absolute/path/douyin-runtime/bin/python --no-deps /absolute/path/douyin_wiki.whl
-```
-
-Install the Playwright browser separately with `python -m playwright install chromium` (`PLAYWRIGHT_DOWNLOAD_HOST` for a custom source). See [`docs/agents/quickstart.md`](docs/agents/quickstart.md).
-
-</details>
-
-## Use it from your agent
-
-Register the STDIO MCP server in your client:
-
-```json
-{
-  "command": "/abs/path/runtime/.venv/bin/python",
-  "args": ["-B", "-m", "douyin_wiki.mcp_server"],
-  "env": {
-    "PYTHONDONTWRITEBYTECODE": "1",
-    "DOUYIN_WIKI_CONFIG": "/abs/path/config.toml",
-    "DOUYIN_WIKI_BROWSER_PROFILE": "/abs/path/browser-profile"
-  }
-}
-```
-
-Typical flow:
-
-1. `capture_douyin` with the share text (and the user's notes as `inspirations`) → returns a `job_id`.
-2. Poll `get_job(job_id, gateway_protocol=2)`.
-3. Videos: `get_analysis_context` → `submit_transcript_correction`; then `get_analysis_context` again → `submit_gateway_analysis`. Each submit carries the latest `context_revision`.
-4. On completion, `get_entry` for the result; later, `search_knowledge` to answer questions with cited evidence.
-
-Creators, collections and favorites use `capture_douyin_creator`, `capture_douyin_collection` and the favorites tools. Full contract: [Gateway guide](docs/gateway-agents.md) · [Integration contract](docs/agents/integration-contract.md).
-
-## Screenshots
-
-| Reader with timeline & source info | Job center |
-|---|---|
-| <img src="docs/images/web-article.png" alt="Article reader"> | <img src="docs/images/web-jobs.png" alt="Job center"> |
-| **Synced creators** | **Generated Obsidian note (Markdown source)** |
-| <img src="docs/images/web-creators.png" alt="Creator imports"> | <img src="docs/images/obsidian-note-source.png" alt="Generated wiki/sources note"> |
-
-Screenshots are from a real local install (Web 0.2.83) with public Douyin tech content.
-
-## FAQ
-
-<details><summary><b>Does it need an OpenAI / Anthropic API key?</b></summary>
-
-No. The tool stores no model keys. Correction and analysis are done by the model of the agent that calls it ("gateway" mode, the only supported mode).
-</details>
-
-<details><summary><b>Is my video uploaded anywhere?</b></summary>
-
-No. Media is downloaded and processed on your Mac; only extracted text is passed to the agent. Media is kept 30 days by default (keyframes kept long-term on new installs), configurable per request with `retention` / `keep_keyframes`.
-</details>
-
-<details><summary><b>Does it touch my everyday Chrome profile?</b></summary>
-
-No. Capture uses a dedicated Playwright profile. Only as a last resort, when no media URL can be obtained, can it fall back to system Chrome cookies.
-</details>
-
-<details><summary><b>Why can't I create captures from the Web UI or CLI?</b></summary>
-
-Since 0.2, all business actions go through MCP so the agent can finish correction and analysis in the same conversation. The Web UI manages existing batches, jobs, reading and tags; retired CLI commands (`capture`, `search`, …) exit with code `2` and point to the MCP tool.
-</details>
-
-<details><summary><b>Which languages are supported?</b></summary>
-
-Chinese and mixed Chinese–English are tested. Other languages need support in both the recognizer and the aligner.
-</details>
-
-## Roadmap
-
-- [ ] English agent guide and docs
-- [ ] Prebuilt wheel releases on GitHub
-- [ ] Demo Vault and end-to-end demo video
-- [ ] ASR / OCR backends beyond macOS and Apple Silicon
-- [ ] More agent clients documented and tested
-- [ ] Automated tests in CI
-
-## Contributing
-
-Issues and PRs are welcome. Please read [`AGENTS.md`](AGENTS.md), [`docs/architecture.md`](docs/architecture.md) and [`docs/troubleshooting.md`](docs/troubleshooting.md) first, and lint with `ruff`. Keep changes local-first: no media goes to models, and the tool stores no API keys.
-
-## License
-
-[MIT](LICENSE) © 2026 WYgao29.
-Model weights are not distributed and follow their upstream licenses: [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) / ForcedAligner (Apache-2.0), [Silero VAD](https://github.com/snakers4/silero-vad) (MIT; MLX conversion cards declare no license), [RapidOCR](https://github.com/RapidAI/RapidOCR).
+[MIT](LICENSE)。原作品 © 2026 WYgao29。

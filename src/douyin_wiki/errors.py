@@ -43,8 +43,38 @@ class LivePhotoUnsupportedError(DouyinWikiError):
     code = "live_photo_unsupported"
 
 
+class CollectionPausedError(DouyinWikiError):
+    """An upstream condition that requires the user to resume the batch."""
+
+    code = "collection_paused"
+    messages = {
+        # A captcha page during download also arrives as "login", so never claim it expired.
+        "login": (
+            "抖音要求重新登录或完成验证。不要自动重试；先请用户在手机上确认账号状态："
+            "需要验证就先完成验证，确认登录已失效时才运行登录命令重新扫码。"
+            "处理完后等用户说「继续」"
+        ),
+        "captcha": (
+            "抖音要求验证。不要自动重试；先请用户在手机上确认账号状态并完成验证，"
+            "处理完后等用户说「继续」"
+        ),
+        "rate_limit": (
+            "抖音限制访问频率。立即停下，不要重试；先请用户在手机上确认账号状态，"
+            "过一段时间后等用户说「继续」"
+        ),
+    }
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(self.messages[reason])
+
+
 class ExternalToolError(DouyinWikiError):
     code = "external_tool_error"
+
+
+class ImportPreparationStopped(Exception):
+    """A shared import batch changed before opening the work page."""
 
 
 class ModelServiceError(ExternalToolError):

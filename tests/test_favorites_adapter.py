@@ -61,6 +61,14 @@ class ScriptedApiClient:
 
 
 @pytest.fixture(autouse=True)
+def no_real_pauses(monkeypatch):
+    async def instant(_):
+        return None
+
+    monkeypatch.setattr("douyin_wiki.adapters.favorites._sleep", instant)
+
+
+@pytest.fixture(autouse=True)
 def scripted_client(monkeypatch):
     monkeypatch.setattr(
         "douyin_wiki.adapters.favorites.FavoritesBrowserClient", ScriptedApiClient, raising=False
@@ -693,7 +701,8 @@ async def test_empty_folder_page_with_advancing_cursor_keeps_later_accessible_wo
     assert result.folders_complete
 
 
-@pytest.mark.parametrize("status", [403, 429])
+# 429 now pauses the run (see test_sediment_review_fixes); 403 stays a generic failure.
+@pytest.mark.parametrize("status", [403])
 async def test_generic_page_http_failure_is_not_a_login_denial(tmp_path, monkeypatch, status):
     monkeypatch.setattr(FakeResponse, "status", status)
     page = SyntheticFavoritesPage(body="服务暂时拒绝访问")

@@ -10,6 +10,7 @@ import signal
 import sqlite3
 import subprocess
 from collections import Counter
+from collections.abc import Callable
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -21,43 +22,23 @@ import httpx
 
 from ..config import MediaSettings
 from ..errors import (
+    CollectionPausedError,
     CookieRequiredError,
     ExternalToolError,
+    ImportPreparationStopped,
     RegionRestrictedError,
     VideoUnavailableError,
 )
 from ..models import AuthCheckResult, OCRObservation, VideoMetadata
+from .egress import install_browser_guard, media_response, permitted_url
+from .egress_proxy import browser_network, proxy_options
 from .image_download import ImageDownloadRejected, download_image_httpx
-from .image_note import _acquire_file_lock, _release_file_lock
+from .image_note import _acquire_file_lock, _release_file_lock, secure_profile_files
 from .share import extract_creator_sec_uid
 
 logger = logging.getLogger(__name__)
 
 DOUYIN_AUTH_COOKIE_NAMES = {"sessionid", "sessionid_ss", "sid_guard"}
-CHROMIUM_DATA_DIRS = {
-    "chrome": Path.home() / "Library/Application Support/Google/Chrome",
-    "chrome-beta": Path.home() / "Library/Application Support/Google/Chrome Beta",
-    "chrome-dev": Path.home() / "Library/Application Support/Google/Chrome Dev",
-    "chrome-canary": Path.home() / "Library/Application Support/Google/Chrome Canary",
-    "edge": Path.home() / "Library/Application Support/Microsoft Edge",
-    "msedge": Path.home() / "Library/Application Support/Microsoft Edge",
-    "msedge-beta": Path.home() / "Library/Application Support/Microsoft Edge Beta",
-    "msedge-dev": Path.home() / "Library/Application Support/Microsoft Edge Dev",
-    "msedge-canary": Path.home() / "Library/Application Support/Microsoft Edge Canary",
-}
-BROWSER_APPS = {
-    "chrome": "Google Chrome",
-    "chrome-beta": "Google Chrome Beta",
-    "chrome-dev": "Google Chrome Dev",
-    "chrome-canary": "Google Chrome Canary",
-    "edge": "Microsoft Edge",
-    "msedge": "Microsoft Edge",
-    "msedge-beta": "Microsoft Edge Beta",
-    "msedge-dev": "Microsoft Edge Dev",
-    "msedge-canary": "Microsoft Edge Canary",
-    "safari": "Safari",
-    "firefox": "Firefox",
-}
 AUTH_FAILURE_TERMS = (
     "fresh cookies",
     "cookies are needed",
@@ -558,29 +539,6 @@ def _short_probe_error(exc: BaseException) -> str:
     return name
 
 
-def _chromium_cookie_databases(settings: MediaSettings) -> list[Path]:
-    """Locate candidate cookie databases without reading or copying cookie values."""
-    browser = settings.browser.lower()
-    root = CHROMIUM_DATA_DIRS.get(browser)
-    if root is None:
-        return []
-    configured = settings.browser_profile
-    if configured:
-        profile = Path(configured).expanduser()
-        profiles = [profile if profile.is_absolute() else root / configured]
-    else:
-        profiles = [root / "Default"]
-        if root.exists():
-            profiles.extend(path for path in sorted(root.glob("Profile *")) if path.is_dir())
-    candidates: list[Path] = []
-    for profile in profiles:
-        for relative in (Path("Network/Cookies"), Path("Cookies")):
-            path = profile / relative
-            if path.is_file() and path not in candidates:
-                candidates.append(path)
-    return candidates
-
-
 def _playwright_profile_cookie_databases(profile_dir: Path) -> list[Path]:
     """Locate Cookie DBs under the dedicated Playwright user-data-dir."""
     candidates: list[Path] = []
@@ -591,7 +549,10 @@ def _playwright_profile_cookie_databases(profile_dir: Path) -> list[Path]:
         Path("Cookies"),
     ):
         path = profile_dir / relative
-        if path.is_file() and path not in candidates:
+        if (
+            path.resolve().is_relative_to(profile_dir.resolve())
+            and path.is_file() and path not in candidates
+        ):
             candidates.append(path)
     return candidates
 
@@ -726,36 +687,28 @@ def _download_cover_candidates(
 def preferred_yt_dlp_cookie_spec(
     profile_dir: Path, settings: MediaSettings
 ) -> tuple[str, str, str]:
-    """Prefer dedicated Playwright profile cookies over system Chrome.
-
-    Returns ``(cookies_from_browser_value, cookie_source, source_kind)`` where
-    ``source_kind`` is ``playwright_profile`` or ``system_browser``.
-
-    Prefer the Playwright profile only when it has usable (non-expired) Douyin
-    auth cookies; a Cookie DB file alone is not enough. Otherwise fall back to
-    the configured system browser — last resort for yt-dlp.
-
-    yt-dlp accepts an absolute Chromium profile path as
-    ``chromium:/path/to/Default``; pointing at ``Default`` makes Local State
-    resolve to the Playwright user-data-dir for decryption.
-    """
-    profile_dbs = _playwright_profile_cookie_databases(profile_dir)
-    if profile_dbs:
-        state, _, _ = _inspect_chromium_auth_cookies(profile_dbs)
-        if state == "available":
-            default = profile_dir / "Default"
-            spec = f"chromium:{default if default.is_dir() else profile_dir}"
-            return spec, str(profile_dir), "playwright_profile"
-    browser = settings.browser
-    if settings.browser_profile:
-        browser = f"{browser}:{settings.browser_profile}"
-    return browser, f"{browser} browser cookie store", "system_browser"
+    """Return an explicit dedicated profile or require a new login."""
+    state, _, _ = _inspect_chromium_auth_cookies(
+        _playwright_profile_cookie_databases(profile_dir)
+    )
+    if state != "available":
+        raise CookieRequiredError("专用浏览器登录不可用，请重新扫码")
+    default = profile_dir / "Default"
+    spec = f"chromium:{default if default.is_dir() else profile_dir}"
+    return spec, str(profile_dir), "playwright_profile"
 
 
 class YtDlpDownloader:
-    def __init__(self, settings: MediaSettings, profile_dir: Path) -> None:
+    def __init__(
+        self,
+        settings: MediaSettings,
+        profile_dir: Path,
+        *,
+        before_navigation: Callable[[], None] | None = None,
+    ) -> None:
         self.settings = settings
         self.profile_dir = profile_dir
+        self._before_navigation = before_navigation
         # Chromium permits only one persistent context per profile directory.
         self._profile_lock = asyncio.Lock()
 
@@ -768,20 +721,16 @@ class YtDlpDownloader:
             try:
                 yield
             finally:
-                await asyncio.to_thread(_release_file_lock, lock_file)
-
-    def _browser_spec(self) -> str:
-        """System Chrome/Edge spec — last-resort yt-dlp cookie source only."""
-        browser = self.settings.browser
-        if self.settings.browser_profile:
-            browser = f"{browser}:{self.settings.browser_profile}"
-        return browser
+                try:
+                    await asyncio.to_thread(secure_profile_files, self.profile_dir)
+                finally:
+                    await asyncio.to_thread(_release_file_lock, lock_file)
 
     def _preferred_yt_dlp_cookie_spec(self) -> tuple[str, str, str]:
         return preferred_yt_dlp_cookie_spec(self.profile_dir, self.settings)
 
     async def check_auth(self, *, video_url: str | None = None) -> AuthCheckResult:
-        """Probe the Playwright CDN path. yt-dlp is a note, never the verdict.
+        """Probe the Playwright CDN path.
 
         Without a work URL this only reads the local cookie database for CLI.
         A URL means the same primary download path: a media address or the first
@@ -789,10 +738,10 @@ class YtDlpDownloader:
         demand login. Anything else is an inconclusive probe.
         """
         if not video_url:
-            return await asyncio.to_thread(self._check_auth_sync, None)
+            return await asyncio.to_thread(self._check_auth_sync)
         probe_url = _validate_douyin_probe_url(video_url)
         outcome = await self._capture_cdn_outcome(probe_url)
-        supplement = await self._yt_dlp_supplement_note(probe_url)
+        supplement = "下载器补充探测已关闭，未作为判定依据。"
         source = str(self.profile_dir)
         media_url = outcome.media.video_url if outcome.media else ""
         if media_url:
@@ -867,52 +816,13 @@ class YtDlpDownloader:
             ),
         }
         try:
-            async with httpx.AsyncClient(
-                follow_redirects=True, timeout=15, headers=headers
-            ) as client:
-                response = await client.get(media_url)
-        except httpx.HTTPError as exc:
-            return (
-                "开头一段未能下载"
-                f"（{type(exc).__name__}）。结论仍按已拿到的媒体地址。"
-            )
-        if response.status_code in {200, 206} and response.content:
-            return f"已下载开头 {len(response.content)} 字节。"
-        return (
-            f"开头一段返回 HTTP {response.status_code}。"
-            "结论仍按已拿到的媒体地址。"
-        )
-
-    async def _yt_dlp_supplement_note(self, video_url: str) -> str:
-        try:
-            return await asyncio.to_thread(self._yt_dlp_supplement_note_sync, video_url)
-        except Exception as exc:
-            return f"yt-dlp 补充信息不可用（{type(exc).__name__}），未作为判定依据。"
-
-    def _yt_dlp_supplement_note_sync(self, video_url: str) -> str:
-        cookie_spec, _, _ = self._preferred_yt_dlp_cookie_spec()
-        try:
-            result = _run(
-                [
-                    "yt-dlp",
-                    "--no-playlist",
-                    "--cookies-from-browser",
-                    cookie_spec,
-                    "--simulate",
-                    "--no-warnings",
-                    "--print",
-                    "%(id)s",
-                    video_url,
-                ],
-                timeout=15,
-            )
-        except ExternalToolError as exc:
-            return f"yt-dlp 补充探测未完成（{exc}），未作为判定依据。"
-        if result.returncode == 0:
-            return "yt-dlp 补充探测成功，未作为判定依据。"
-        tail = (result.stderr or result.stdout or "").strip().splitlines()
-        line = tail[-1][:180] if tail else "无输出"
-        return f"yt-dlp 补充探测失败，未作为判定依据。{line}"
+            async with media_response(media_url, headers=headers) as response:
+                if response.status_code in {200, 206}:
+                    chunk = await anext(response.aiter_bytes(chunk_size=4096), b"")
+                    return f"已下载开头 {len(chunk)} 字节。"
+                return f"开头一段返回 HTTP {response.status_code}。"
+        except (httpx.HTTPError, ExternalToolError) as exc:
+            return f"开头一段未能下载（{type(exc).__name__}）。"
 
     async def _page_confirms_login(self, page: Any) -> bool:
         """True only when this work page is a login or verification wall."""
@@ -930,172 +840,32 @@ class YtDlpDownloader:
             body = ""
         return _page_auth_blocked(body, None, url)
 
-    def _check_auth_sync(self, video_url: str | None) -> AuthCheckResult:
-        cookie_spec, preferred_source, source_kind = self._preferred_yt_dlp_cookie_spec()
-        profile_state, profile_count, _ = _inspect_chromium_auth_cookies(
+    def _check_auth_sync(self) -> AuthCheckResult:
+        state, cookie_count, _ = _inspect_chromium_auth_cookies(
             _playwright_profile_cookie_databases(self.profile_dir)
         )
-        chrome_state, _chrome_count, chrome_db = _inspect_chromium_auth_cookies(
-            _chromium_cookie_databases(self.settings)
-        )
-        if source_kind == "playwright_profile":
-            state, cookie_count = profile_state, profile_count
-            source = preferred_source
-        else:
-            state, cookie_count = chrome_state, _chrome_count
-            source = preferred_source
-            if chrome_db is not None:
-                source = str(chrome_db.parent)
-
-        dual_note = ""
-        if source_kind == "playwright_profile" and chrome_state == "available":
-            dual_note = (
-                "（主路径：专用 Playwright Profile；系统 Chrome 另有登录 Cookie，"
-                "仅作 yt-dlp 最后回退）"
-            )
-        elif source_kind == "system_browser" and profile_state in {"missing", "expired"}:
-            dual_note = (
-                "（专用 Playwright Profile 尚无可用会话；"
-                "当前回退系统浏览器 Cookie。"
-                "主下载走 CDN 时请运行 douyin-wiki auth douyin "
-                "写入专用 Profile）"
-            )
-
-        if video_url:
-            probe_url = _validate_douyin_probe_url(video_url)
-            result = _run(
-                [
-                    "yt-dlp",
-                    "--no-playlist",
-                    "--cookies-from-browser",
-                    cookie_spec,
-                    "--simulate",
-                    "--no-warnings",
-                    "--print",
-                    "%(id)s",
-                    probe_url,
-                ],
-                timeout=120,
-            )
-            if result.returncode == 0:
-                where = (
-                    "专用 Playwright Profile"
-                    if source_kind == "playwright_profile"
-                    else "本机浏览器会话"
-                )
-                return AuthCheckResult(
-                    scope="video",
-                    state="ready",
-                    ok=True,
-                    server_verified=True,
-                    cookie_source=source,
-                    message=f"yt-dlp 已使用{where}成功访问该抖音作品{dual_note}",
-                )
-            message = (result.stderr or result.stdout or "").lower()
-            if _looks_like_auth_failure(message) and state != "available":
-                return AuthCheckResult(
-                    scope="video",
-                    state="needs_login",
-                    ok=False,
-                    server_verified=True,
-                    cookie_source=source,
-                    message=f"视频探测失败，且未检测到有效登录 Cookie{dual_note}",
-                    action=(
-                        "douyin-wiki auth douyin"
-                        if source_kind == "playwright_profile"
-                        else "douyin-wiki auth video"
-                    ),
-                )
-            local_message = {
-                "available": "检测到未过期的抖音登录 Cookie",
-                "expired": "检测到的抖音登录 Cookie 已过期",
-                "missing": "没有检测到抖音登录 Cookie",
-                "error": "无法读取浏览器 Cookie 数据库",
-            }[state]
-            return AuthCheckResult(
-                scope="video",
-                state="unverified" if state == "available" else state,
-                ok=False,
-                server_verified=False,
-                cookie_source=source,
-                message=(
-                    f"{local_message}；yt-dlp 未能提取该作品，"
-                    f"无法判定是否需要重新登录{dual_note}"
-                ),
-                action=None
-                if state == "available"
-                else (
-                    "douyin-wiki auth douyin"
-                    if source_kind == "playwright_profile"
-                    else "douyin-wiki auth video"
-                ),
-            )
-
-        browser_key = self.settings.browser.lower()
-        if source_kind == "system_browser" and browser_key not in CHROMIUM_DATA_DIRS:
-            return AuthCheckResult(
-                scope="video",
-                state="unavailable",
-                ok=False,
-                server_verified=False,
-                cookie_source=source,
-                message="当前浏览器不支持本地无泄露 Cookie 健康检查",
-                action="请使用 auth status --video-url 指定抖音作品进行 yt-dlp 探测",
-            )
         messages = {
-            "available": f"检测到 {cookie_count} 个未过期的抖音登录 Cookie；尚未联网验证",
-            "expired": "检测到的抖音登录 Cookie 已过期",
-            "missing": "没有检测到抖音登录 Cookie",
-            "error": "浏览器 Cookie 数据库存在，但当前进程无法读取",
+            "available": f"专用浏览器有 {cookie_count} 个未过期的登录 Cookie，尚未联网验证",
+            "expired": "专用浏览器登录已过期",
+            "missing": "专用浏览器尚未登录",
+            "error": "专用浏览器登录状态无法读取",
         }
-        action = None
-        if state != "available":
-            # Prefer seeding the dedicated Playwright profile (CDN primary path).
-            action = (
-                "douyin-wiki auth douyin"
-                if profile_state != "available"
-                else "douyin-wiki auth video"
-            )
         return AuthCheckResult(
             scope="video",
             state=state,
             ok=state == "available",
             server_verified=False,
-            cookie_source=source,
-            message=f"{messages[state]}{dual_note}",
-            action=action,
+            cookie_source=str(self.profile_dir),
+            message=messages[state],
+            action=None if state == "available" else "douyin-wiki auth douyin",
         )
 
     async def authenticate(self) -> AuthCheckResult:
-        """Open system browser to seed last-resort yt-dlp cookies.
+        """Keep the legacy video login command on the dedicated profile."""
+        from .image_note import PlaywrightImageNoteDownloader
 
-        Primary video download uses the dedicated Playwright profile (CDN path).
-        Prefer ``douyin-wiki auth douyin`` to seed that profile; this command only
-        refreshes the configured system browser Cookie DB used as yt-dlp fallback.
-        """
-        browser = self.settings.browser.lower()
-        app_name = BROWSER_APPS.get(browser)
-        if app_name is None:
-            raise ExternalToolError(f"不支持自动打开浏览器：{self.settings.browser}")
-        result = await asyncio.to_thread(
-            _run,
-            ["open", "-a", app_name, "https://www.douyin.com/"],
-            timeout=30,
-        )
-        _require_success(result, "open")
-        return AuthCheckResult(
-            scope="video",
-            state="unverified",
-            ok=False,
-            server_verified=False,
-            cookie_source=f"{self._browser_spec()} browser cookie store",
-            message=(
-                "已打开系统浏览器（仅作 yt-dlp 最后回退的 Cookie 来源）。"
-                "主下载/CDN 路径请改用 douyin-wiki auth douyin "
-                "登录专用 Playwright Profile；完成后运行 auth status"
-            ),
-            action="douyin-wiki auth douyin",
-        )
+        await PlaywrightImageNoteDownloader(self.settings, self.profile_dir).authenticate()
+        return await self.check_auth()
 
     async def _capture_cdn_url(self, url: str) -> CapturedCdnMedia | None:
         """Capture CDN media for download. Auth uses :meth:`_capture_cdn_outcome`."""
@@ -1111,7 +881,6 @@ class YtDlpDownloader:
             return CdnCaptureOutcome(error="未安装 Playwright，无法用专用浏览器探测下载")
 
         profile_dir = self.profile_dir
-        profile_dir.mkdir(parents=True, exist_ok=True)
         expected_work_id = None
         for part in urlsplit(url).path.strip("/").split("/"):
             if part.isdigit() and len(part) >= 10:
@@ -1123,13 +892,27 @@ class YtDlpDownloader:
         payloads: list[Any] = []
         payload_tasks: list[asyncio.Task[Any]] = []
         media_hosts: Counter[str] = Counter()
+        # Any HTTP 429 seen by the page pauses the batch before media is fetched.
+        rate_limited: list[str] = []
 
         try:
-            async with self._locked_profile(), async_playwright() as playwright:
+            async with (
+                self._locked_profile(),
+                async_playwright() as playwright,
+                browser_network() as endpoint,
+            ):
+                from .image_note import PlaywrightImageNoteDownloader
+
+                if self._before_navigation is not None:
+                    self._before_navigation()
+                PlaywrightImageNoteDownloader(self.settings, profile_dir)._prepare_profile()
                 context = await playwright.chromium.launch_persistent_context(
                     user_data_dir=str(profile_dir),
                     headless=True,
+                    service_workers="block",
+                    **proxy_options(endpoint),
                 )
+                await install_browser_guard(context)
                 try:
                     page = (
                         context.pages[0] if context.pages else await context.new_page()
@@ -1140,6 +923,9 @@ class YtDlpDownloader:
                         host = (urlsplit(resp_url).hostname or "").lower()
                         content_type = response.headers.get("content-type", "")
                         status = int(response.status or 0)
+                        if status == 429:
+                            rate_limited.append(resp_url)
+                            return
                         lowered_type = content_type.lower()
                         binary = lowered_type.startswith("application/octet-stream")
                         media_type = lowered_type.startswith(("video/", "audio/"))
@@ -1198,7 +984,13 @@ class YtDlpDownloader:
                             return
 
                     page.on("response", on_response)
-                    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                    if self._before_navigation is not None:
+                        self._before_navigation()
+                    response = await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                    if getattr(response, "status", None) == 429 or rate_limited:
+                        raise CollectionPausedError("rate_limit")
+                    if getattr(response, "status", None) in {404, 410}:
+                        raise VideoUnavailableError("作品已移除")
 
                     deadline = asyncio.get_running_loop().time() + 15.0
                     video_url: str | None = None
@@ -1214,6 +1006,8 @@ class YtDlpDownloader:
                     loop_audio_anchors: list[str] = []
                     loop_audio_markers: set[str] = set()
                     while asyncio.get_running_loop().time() < deadline:
+                        if rate_limited:
+                            raise CollectionPausedError("rate_limit")
                         now = asyncio.get_running_loop().time()
                         if payloads:
                             # A later detail can add anchors missing from an
@@ -1328,9 +1122,13 @@ class YtDlpDownloader:
                                 "作品接口 JSON 解析超时，继续使用已捕获的元数据"
                             )
 
+                    if rate_limited:
+                        raise CollectionPausedError("rate_limit")
                     page_title = (
                         (await page.title()).strip().removesuffix(" - 抖音").strip()
                     )
+                    if rate_limited:
+                        raise CollectionPausedError("rate_limit")
                     dom_meta = await page.evaluate(
                         """
                             () => {
@@ -1347,6 +1145,10 @@ class YtDlpDownloader:
                             }
                             """
                     )
+                    # A 429 may arrive while the title and DOM are read; never hand the
+                    # media to the download step after that.
+                    if rate_limited:
+                        raise CollectionPausedError("rate_limit")
 
                     info_parts: list[dict[str, Any]] = []
                     aweme_detail: dict[str, Any] | None = None
@@ -1414,8 +1216,11 @@ class YtDlpDownloader:
                     # Without both a target work ID and its media anchors, a
                     # page CDN response may belong to an ad or recommendation.
                     if not expected_work_id or not video_markers or not video_url:
-                        return CdnCaptureOutcome(
-                            login_required=await self._page_confirms_login(page),
+                        login_required = await self._page_confirms_login(page)
+                        if rate_limited:
+                            raise CollectionPausedError("rate_limit")
+                        outcome = CdnCaptureOutcome(
+                            login_required=login_required,
                             error=(
                                 f"媒体响应 {sum(media_hosts.values())} 个，视频候选 "
                                 f"{len(video_candidates)} 个，音频候选 {len(audio_candidates)} 个；"
@@ -1423,19 +1228,29 @@ class YtDlpDownloader:
                                 f"作品媒体关联{'存在但没有匹配' if video_markers else '缺失'}"
                             ),
                         )
-                    return CdnCaptureOutcome(
-                        media=CapturedCdnMedia(
-                            video_url=video_url,
-                            audio_url=audio_url,
-                            unbound_audio_seen=bool(audio_candidates and not audio_url),
-                            page_title=page_title or info.get("title"),
-                            info=info,
+                    else:
+                        outcome = CdnCaptureOutcome(
+                            media=CapturedCdnMedia(
+                                video_url=video_url,
+                                audio_url=audio_url,
+                                unbound_audio_seen=bool(audio_candidates and not audio_url),
+                                page_title=page_title or info.get("title"),
+                                info=info,
+                            )
                         )
-                    )
                 finally:
                     await context.close()
+            if rate_limited:
+                raise CollectionPausedError("rate_limit")
+            return outcome
+        except (CollectionPausedError, ImportPreparationStopped):
+            raise
         except Exception as exc:
-            logger.exception("Playwright CDN 拦截失败：%s", url)
+            if rate_limited:
+                raise CollectionPausedError("rate_limit") from exc
+            if isinstance(exc, VideoUnavailableError):
+                raise
+            logger.warning("Playwright CDN 拦截失败（%s）", type(exc).__name__)
             text = f"{type(exc).__name__}: {exc}"
             if _looks_like_auth_failure(text):
                 return CdnCaptureOutcome(
@@ -1443,141 +1258,46 @@ class YtDlpDownloader:
                 )
             return CdnCaptureOutcome(error=_short_probe_error(exc))
 
-    async def _fetch_info_json(self, url: str, target_dir: Path) -> dict[str, Any]:
-        """Secondary metadata-only yt-dlp pass for CDN downloads that lack info.json."""
-        target_dir.mkdir(parents=True, exist_ok=True)
-        output_template = str(target_dir / "original.%(ext)s")
-        cookie_spec, _, _ = self._preferred_yt_dlp_cookie_spec()
-        command = [
-            "yt-dlp",
-            "--no-playlist",
-            "--skip-download",
-            "--write-info-json",
-            "--no-write-thumbnail",
-            "--no-embed-thumbnail",
-            "--convert-thumbnails",
-            "none",
-            "--cookies-from-browser",
-            cookie_spec,
-            "--no-warnings",
-            "--output",
-            output_template,
-            url,
-        ]
-        result = await asyncio.to_thread(_run, command, timeout=180)
-        if result.returncode != 0:
-            logger.warning(
-                "CDN 路径元数据补充失败：%s",
-                (result.stderr or result.stdout or "").strip()[:500],
-            )
-            return {}
-        info_files = list(target_dir.glob("original.info.json"))
-        if not info_files:
-            return {}
+    async def _download_direct(self, url: str, target: Path, media_type: str) -> None:
+        staged = target.with_suffix(".part")
         try:
-            return json.loads(info_files[0].read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            logger.warning("CDN 路径元数据 JSON 无法解析")
-            return {}
-
-    def _page_download_command(self, url: str, output_template: str) -> list[str]:
-        cookie_spec, _, _ = self._preferred_yt_dlp_cookie_spec()
-        return [
-            "yt-dlp",
-            "--no-playlist",
-            "--cookies-from-browser",
-            cookie_spec,
-            "--write-info-json",
-            "--no-write-thumbnail",
-            "--no-embed-thumbnail",
-            "--convert-thumbnails",
-            "none",
-            "--merge-output-format",
-            "mp4",
-            "--output",
-            output_template,
-            url,
-        ]
-
-    def _require_download_success(
-        self,
-        result: subprocess.CompletedProcess[str],
-        *,
-        tool: str,
-        page_fallback: bool,
-    ) -> None:
-        try:
-            _require_success(result, tool)
-        except CookieRequiredError as exc:
-            if page_fallback:
-                _, preferred_source, source_kind = self._preferred_yt_dlp_cookie_spec()
-                databases = (
-                    _playwright_profile_cookie_databases(self.profile_dir)
-                    if source_kind == "playwright_profile"
-                    else _chromium_cookie_databases(self.settings)
-                )
-                local_state, _, _ = _inspect_chromium_auth_cookies(databases)
-                if local_state == "available" and "fresh cookies" in (
-                    result.stderr or ""
-                ).lower():
-                    raise ExternalToolError(
-                        "yt-dlp 未能提取抖音作品；"
-                        f"{preferred_source} 已有未过期登录 Cookie，"
-                        "不能判定为需要重新登录",
-                        details=exc.details,
-                    ) from exc
-            raise
+            async with media_response(
+                url, headers={"Referer": "https://www.douyin.com/"}
+            ) as response:
+                content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+                if response.status_code != 200 or not (
+                    content_type.startswith(media_type + "/")
+                    or content_type == "application/octet-stream"
+                ):
+                    raise ExternalToolError("媒体服务器未返回预期的音视频内容")
+                with staged.open("wb") as output:
+                    async for chunk in response.aiter_bytes():
+                        output.write(chunk)
+                if not staged.stat().st_size:
+                    raise ExternalToolError("媒体服务器返回空文件")
+                staged.replace(target)
+        except httpx.HTTPError:
+            raise ExternalToolError("媒体下载网络请求失败") from None
+        finally:
+            staged.unlink(missing_ok=True)
 
     async def download(self, url: str, video_id: str, target_dir: Path) -> VideoMetadata:
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        # Step 1: Use Playwright to capture CDN video + audio URLs from the video page.
-        cdn_result = await self._capture_cdn_url(url)
-
-        video_url: str
-        audio_url: str | None
-        page_title: str | None = None
-        page_info: dict[str, Any] = {}
+        if not permitted_url(url):
+            raise ExternalToolError("拒绝访问未审核的作品地址")
+        outcome = await self._capture_cdn_outcome(url)
+        cdn_result = outcome.media
         if cdn_result is None:
-            video_url = url
-            audio_url = None
-        else:
-            video_url = cdn_result.video_url
-            audio_url = cdn_result.audio_url
-            page_title = cdn_result.page_title
-            page_info = dict(cdn_result.info)
-
-        # Download the video before merging a separately served audio stream.
-        output_template = str(target_dir / "original.%(ext)s")
-        command = [
-            "yt-dlp",
-            "--no-playlist",
-            "--output",
-            output_template,
-        ]
-        if cdn_result is not None:
-            command += ["--referer", "https://www.douyin.com/"]
-            command.append(video_url)
-        else:
-            # Fallback: prefer dedicated Playwright profile cookies; system Chrome last.
-            command = self._page_download_command(url, output_template)
-        result = await asyncio.to_thread(_run, command, timeout=7200)
-        self._require_download_success(result, tool="yt-dlp", page_fallback=cdn_result is None)
-
-        def media_files(prefix: str) -> list[Path]:
-            return [
-                path
-                for path in target_dir.glob(f"{prefix}.*")
-                if path.is_file()
-                and path.suffix.lower()
-                not in {".json", ".jpg", ".jpeg", ".png", ".webp", ".part"}
-            ]
-
-        video_files = media_files("original")
-        if not video_files:
-            raise ExternalToolError("yt-dlp 未生成视频文件")
-        if cdn_result is not None and (audio_url or cdn_result.unbound_audio_seen):
-            video_path = max(video_files, key=lambda path: path.stat().st_size)
+            if outcome.login_required:
+                raise CookieRequiredError("专用浏览器需要重新登录或完成验证")
+            raise ExternalToolError("专用浏览器未取得可用的媒体地址")
+        audio_url = cdn_result.audio_url
+        page_title = cdn_result.page_title
+        info = dict(cdn_result.info)
+        video_path = target_dir / "original.mp4"
+        await self._download_direct(cdn_result.video_url, video_path, "video")
+        if audio_url or cdn_result.unbound_audio_seen:
             probe = await asyncio.to_thread(
                 _run,
                 [
@@ -1600,40 +1320,10 @@ class YtDlpDownloader:
                 # with a separate music/CDN response from the page.
                 audio_url = None
             elif not audio_url and cdn_result.unbound_audio_seen:
-                # Never analyze a silent CDN video while an observed separate
-                # audio stream cannot be tied to this work.
-                for path in video_files:
-                    path.unlink()
-                fallback = await asyncio.to_thread(
-                    _run, self._page_download_command(url, output_template), timeout=7200
-                )
-                self._require_download_success(
-                    fallback, tool="yt-dlp 页面回退下载", page_fallback=True
-                )
-                cdn_result = None
-                page_title = None
-                page_info = {}
-                video_files = media_files("original")
-                if not video_files:
-                    raise ExternalToolError("页面回退下载未生成视频文件")
+                raise ExternalToolError("未取得可确认属于该作品的音轨")
         if audio_url:
-            audio_command = [
-                "yt-dlp",
-                "--no-playlist",
-                "--output",
-                str(target_dir / "audio.%(ext)s"),
-                "--referer",
-                "https://www.douyin.com/",
-                audio_url,
-            ]
-            audio_result = await asyncio.to_thread(_run, audio_command, timeout=7200)
-            _require_success(audio_result, "yt-dlp 音频下载")
-            audio_files = media_files("audio")
-            if not audio_files:
-                raise ExternalToolError("yt-dlp 未生成音频文件")
-            # Same selection rule as final media_path: largest candidate wins.
-            video_path = max(video_files, key=lambda path: path.stat().st_size)
-            audio_path = max(audio_files, key=lambda path: path.stat().st_size)
+            audio_path = target_dir / "audio.mp4"
+            await self._download_direct(audio_url, audio_path, "audio")
             merged = target_dir / "merged.mp4"
             merge_result = await asyncio.to_thread(
                 _run,
@@ -1658,46 +1348,12 @@ class YtDlpDownloader:
             _require_success(merge_result, "ffmpeg 合并音视频")
             if not merged.is_file() or merged.stat().st_size == 0:
                 raise ExternalToolError("ffmpeg 未生成合并后的视频")
-            final_video = target_dir / "original.mp4"
-            for path in video_files:
-                path.unlink()
-            merged.replace(final_video)
-            # Keep independent audio.mp4 for ASR (service looks for that name).
-            preferred_audio = target_dir / "audio.mp4"
-            if audio_path.resolve() != preferred_audio.resolve():
-                preferred_audio.unlink(missing_ok=True)
-                audio_path.replace(preferred_audio)
+            merged.replace(video_path)
 
-        info_files = list(target_dir.glob("original.info.json"))
-        info: dict[str, Any] = {}
-        if info_files:
-            info = json.loads(info_files[0].read_text(encoding="utf-8"))
-        elif cdn_result is not None:
-            info = dict(page_info)
-            # Fill gaps so creator adoption and thumbnails still work.
-            has_creator = bool(
-                info.get("creator_sec_uid")
-                or extract_creator_sec_uid(
-                    str(info.get("channel_url") or info.get("uploader_url") or "")
-                )
-            )
-            has_identity = bool(info.get("title") or info.get("description"))
-            has_author = bool(info.get("channel") or info.get("uploader"))
-            if (
-                not has_creator
-                or not info.get("thumbnails")
-                or not has_identity
-                or not has_author
-            ):
-                secondary = await self._fetch_info_json(url, target_dir)
-                info = _merge_info(info, secondary)
         downloaded_cover = await asyncio.to_thread(
             _download_cover_candidates, info, target_dir, reuse_cache=True
         )
-        candidates = media_files("original")
-        if not candidates:
-            raise ExternalToolError("yt-dlp 未生成视频文件")
-        media_path = max(candidates, key=lambda path: path.stat().st_size)
+        media_path = video_path
         if downloaded_cover is None:
             for kind in ("cover", "origin_cover", "dynamic_cover"):
                 if downloaded_cover := _cached_cover(target_dir, kind):
@@ -1710,7 +1366,7 @@ class YtDlpDownloader:
         channel_url = str(info.get("channel_url") or info.get("uploader_url") or "")
         creator_sec_uid = info.get("creator_sec_uid") or extract_creator_sec_uid(channel_url)
         return VideoMetadata(
-            video_id=video_id if cdn_result is not None else str(info.get("id") or video_id),
+            video_id=video_id,
             original_url=url,
             canonical_url=f"https://www.douyin.com/video/{video_id}",
             title=page_title or info.get("title") or info.get("description") or "抖音视频",

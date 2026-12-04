@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import random
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
@@ -8,11 +11,14 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from ..config import MediaSettings
-from ..errors import BrowserAuthRequiredError, ExternalToolError
+from ..errors import BrowserAuthRequiredError, CollectionPausedError, ExternalToolError
 from ..favorites_models import FavoriteFolder, FavoriteInventory, FavoriteWork
 from ..models import AuthCheckResult
-from .favorites_api import Resource, parse_favorite_page
+from .egress import install_browser_guard
+from .egress_proxy import browser_network, proxy_options
+from .favorites_api import Resource, _work, parse_favorite_page
 from .favorites_browser import FavoritesBrowserClient
+from .field_probe import FieldProbe
 from .image_note import (
     PlaywrightImageNoteDownloader,
     _page_auth_blocked,
@@ -20,6 +26,20 @@ from .image_note import (
 )
 
 Checkpoint = Callable[[FavoriteInventory], Awaitable[None]]
+
+
+def _is_douyin_api(response: Any) -> bool:
+    try:
+        target = urlsplit(str(response.url))
+    except ValueError:
+        return False
+    return target.hostname == "www.douyin.com" and target.path.startswith("/aweme/")
+
+
+# Indirection so tests can observe the pauses without sleeping.
+_sleep = asyncio.sleep
+_uniform = random.uniform
+_SCAN_ROUNDS = 500
 _STABLE_FOLDER_ID = re.compile(r"^[0-9]{1,32}$")
 
 _ACCOUNT_SNAPSHOT_JS = r"""
@@ -200,6 +220,29 @@ def _works_from_dom(
     return _merge_works(works), warnings
 
 
+# The page shows neither duration nor image count, but the collection API it
+# loads while scrolling does. Its records only
+# fill those two fields on rows the page already listed, never add or retype rows.
+_LISTCOLLECTION_PATH = "/aweme/v1/web/aweme/listcollection"
+_DETAIL_BODY_LIMIT = 2 * 1024 * 1024
+Detail = tuple[str, int | None, int | None]  # source_kind, duration_ms, image_count
+
+
+def _with_details(works: list[FavoriteWork], details: dict[str, Detail]) -> list[FavoriteWork]:
+    filled = []
+    for work in works:
+        detail = details.get(work.work_id)
+        if detail is not None and detail[0] == work.source_kind:
+            update = {}
+            if work.duration_ms is None and detail[1] is not None:
+                update["duration_ms"] = detail[1]
+            if work.image_count is None and detail[2] is not None:
+                update["image_count"] = detail[2]
+            work = work.model_copy(update=update) if update else work
+        filled.append(work)
+    return filled
+
+
 def _merge_works(works: Iterable[FavoriteWork]) -> list[FavoriteWork]:
     merged: dict[str, FavoriteWork] = {}
     for work in works:
@@ -221,6 +264,10 @@ def _merge_works(works: Iterable[FavoriteWork]) -> list[FavoriteWork]:
                 "available": existing.available or work.available,
                 "title": work.title if existing.title == "抖音作品" else existing.title,
                 "author": existing.author or work.author,
+                "duration_ms": (
+                    existing.duration_ms if existing.duration_ms is not None else work.duration_ms
+                ),
+                "image_count": existing.image_count or work.image_count,
             }
         )
     return list(merged.values())
@@ -229,8 +276,45 @@ def _merge_works(works: Iterable[FavoriteWork]) -> list[FavoriteWork]:
 class DouyinFavoritesAdapter(PlaywrightImageNoteDownloader):
     """Read favorites through the isolated persistent browser profile."""
 
-    def __init__(self, settings: MediaSettings, profile_dir: Path) -> None:
+    def __init__(
+        self,
+        settings: MediaSettings,
+        profile_dir: Path,
+        *,
+        max_works: int | None = None,
+        max_pages: int | None = None,
+        pause_range: tuple[float, float] = (2.0, 5.0),
+        field_probe: FieldProbe | None = None,
+    ) -> None:
         super().__init__(settings, profile_dir)
+        self.field_probe = field_probe
+        self.max_works = max_works
+        self.max_pages = max_pages
+        self.pause_range = pause_range
+        self._budget: int | None = max_pages
+
+    def _spend(self) -> bool:
+        """Take one request from this inventory's shared budget (``max_pages``)."""
+        if self._budget is None:
+            return True
+        if self._budget <= 0:
+            return False
+        self._budget -= 1
+        return True
+
+    def _stop_if_rate_limited(self) -> None:
+        if getattr(self, "_rate_limited", False):
+            raise CollectionPausedError("rate_limit")
+
+    def _over_work_limit(self, count: int) -> bool:
+        return self.max_works is not None and count > self.max_works
+
+    def _work_limit_reached(self, count: int) -> bool:
+        return self.max_works is not None and count >= self.max_works
+
+    async def _pause(self) -> None:
+        """Wait a random time so consecutive requests are not evenly spaced."""
+        await _sleep(_uniform(*self.pause_range))
 
     async def check_auth(self) -> AuthCheckResult:
         async with self._locked_profile():
@@ -259,10 +343,15 @@ class DouyinFavoritesAdapter(PlaywrightImageNoteDownloader):
             raise ExternalToolError("未安装 Playwright；请运行 uv sync") from exc
 
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        async with self._locked_profile(), async_playwright() as playwright:
+        async with (
+            self._locked_profile(),
+            async_playwright() as playwright,
+            browser_network() as endpoint,
+        ):
             context = await playwright.chromium.launch_persistent_context(
-                **self._launch_options(headless=True)
+                **self._launch_options(headless=True), **proxy_options(endpoint)
             )
+            await install_browser_guard(context)
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
                 cookies = await context.cookies("https://www.douyin.com/")
@@ -287,15 +376,98 @@ class DouyinFavoritesAdapter(PlaywrightImageNoteDownloader):
         expected_account_id: str | None,
         on_checkpoint: Checkpoint | None,
     ) -> FavoriteInventory:
-        async with FavoritesBrowserClient(page) as client:
-            return await self._inventory_with_client(
-                client,
-                cookies=cookies,
-                folder_ids=folder_ids,
-                directory_only=directory_only,
-                expected_account_id=expected_account_id,
-                on_checkpoint=on_checkpoint,
+        self._budget = self.max_pages  # one budget for directory, folders and scrolling
+        self._rate_limited = False
+        self._details: dict[str, Detail] = {}
+        probe_tasks: set[asyncio.Task] = set()
+
+        def track(coroutine) -> None:
+            task = asyncio.ensure_future(coroutine)
+            probe_tasks.add(task)
+            task.add_done_callback(probe_tasks.discard)
+
+        def on_response(response: Any) -> None:
+            if getattr(response, "status", None) == 429 and _is_douyin_api(response):
+                self._rate_limited = True  # the scan loops stop at their next step
+            track(self._collect_details(response))
+            if self.field_probe is not None:
+                track(self._probe_response(response))
+
+        probing = hasattr(page, "on")
+        if probing:
+            page.on("response", on_response)
+        try:
+            async with FavoritesBrowserClient(page) as client:
+                inventory = await self._inventory_with_client(
+                    client,
+                    cookies=cookies,
+                    folder_ids=folder_ids,
+                    directory_only=directory_only,
+                    expected_account_id=expected_account_id,
+                    on_checkpoint=on_checkpoint,
+                )
+            if probing:
+                await asyncio.gather(*probe_tasks, return_exceptions=True)
+            return inventory.model_copy(
+                update={"works": _with_details(inventory.works, self._details)}
             )
+        finally:
+            if probing:
+                page.remove_listener("response", on_response)
+                await asyncio.gather(*probe_tasks, return_exceptions=True)
+                if self.field_probe is not None:
+                    self.field_probe.flush()
+
+    async def _collect_details(self, response: Any) -> None:
+        """Remember duration and image count from a successful collection API page."""
+        try:
+            target = urlsplit(response.url)
+            content_type = str(response.headers.get("content-type", "")).lower()
+            if (
+                target.scheme != "https"
+                or target.hostname != "www.douyin.com"
+                or target.port is not None
+                or target.path.rstrip("/") != _LISTCOLLECTION_PATH
+                or getattr(response, "status", None) != 200
+                or "json" not in content_type
+            ):
+                return
+            raw = await response.body()
+            if len(raw) > _DETAIL_BODY_LIMIT:
+                return
+            records = json.loads(raw).get("aweme_list")
+            if not isinstance(records, list):
+                return
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                work, _ = _work(record, None)
+                if work is not None:
+                    self._details[work.work_id] = (
+                        work.source_kind, work.duration_ms, work.image_count
+                    )
+        except Exception:
+            return
+
+    async def _probe_response(self, response: Any) -> None:
+        """Note the field names of a Douyin API JSON response; values are never kept."""
+        try:
+            target = urlsplit(response.url)
+            content_type = str(response.headers.get("content-type", "")).lower()
+            if (
+                target.scheme != "https"
+                or target.hostname != "www.douyin.com"
+                or not target.path.startswith("/aweme/")
+                or "json" not in content_type
+            ):
+                return
+            raw = await response.body()
+            if not self.field_probe.accepts_size(len(raw)):
+                return
+            body = json.loads(raw)
+        except Exception:
+            return
+        self.field_probe.add(target.path, body)
 
     async def _inventory_with_client(
         self,
@@ -325,6 +497,8 @@ class DouyinFavoritesAdapter(PlaywrightImageNoteDownloader):
                 "收藏清点需要专用浏览器登录",
                 details={"action": "douyin-wiki auth douyin"},
             )
+        if status == 429:
+            raise CollectionPausedError("rate_limit")
         if status is not None and status >= 400:
             raise ExternalToolError(f"收藏页面 HTTP 状态异常：{status}")
         account = await self._read_initial_account(page)
@@ -468,7 +642,13 @@ class DouyinFavoritesAdapter(PlaywrightImageNoteDownloader):
         cursor, seen_cursors = "0", set()
         terminal, valid, reported = False, True, None
         trusted = bool(existing) or (resource == "folder" and bool(folders))
-        for _ in range(500):
+        for round_index in range(_SCAN_ROUNDS):
+            self._stop_if_rate_limited()
+            if not self._spend():
+                warnings.append("收藏清点达到请求上限，结果不完整")
+                break
+            if round_index or resource == "folder":
+                await self._pause()
             await self._assert_account(client.page, account_id)
             seen_cursors.add(cursor)
             try:
@@ -508,6 +688,9 @@ class DouyinFavoritesAdapter(PlaywrightImageNoteDownloader):
                 break
             if parsed.has_more is None:
                 break
+            if resource == "folder" and self._work_limit_reached(len(works)):
+                warnings.append(f"收藏清点达到 {self.max_works} 条上限，结果不完整")
+                break
             if not parsed.next_cursor or parsed.next_cursor in seen_cursors:
                 warnings.append("收藏接口分页 cursor 缺失、不推进或循环，清点不完整")
                 break
@@ -522,6 +705,9 @@ class DouyinFavoritesAdapter(PlaywrightImageNoteDownloader):
         else:
             warnings.append("收藏清点达到安全扫描上限，结果不完整")
         complete = terminal and valid
+        if resource == "folder" and self._over_work_limit(len(works)):
+            warnings.append(f"收藏清点达到 {self.max_works} 条上限，结果不完整")
+            complete = False
         if resource == "directory":
             if reported is not None and reported != len(catalog):
                 warnings.append(f"收藏夹目录显示 {reported} 个，实际读取 {len(catalog)} 个")
@@ -566,7 +752,8 @@ class DouyinFavoritesAdapter(PlaywrightImageNoteDownloader):
         previous_count = len(works)
         idle_rounds = 0
         terminal = False
-        for _ in range(500):
+        for _ in range(_SCAN_ROUNDS):
+            self._stop_if_rate_limited()
             body = (await page.locator("body").inner_text(timeout=10_000))[:20_000]
             current = await page.evaluate(_ACCOUNT_SNAPSHOT_JS)
             if (
@@ -600,6 +787,9 @@ class DouyinFavoritesAdapter(PlaywrightImageNoteDownloader):
                 )
             if terminal:
                 break
+            if self._work_limit_reached(len(works)):
+                warnings.append(f"收藏清点达到 {self.max_works} 条上限，结果不完整")
+                break
 
             if len(works) == previous_count:
                 idle_rounds += 1
@@ -608,13 +798,19 @@ class DouyinFavoritesAdapter(PlaywrightImageNoteDownloader):
                 previous_count = len(works)
             if idle_rounds >= 5:
                 break
+            if not self._spend():
+                warnings.append("收藏清点达到请求上限，结果不完整")
+                break
             scrolled = await page.evaluate(_SCROLL_LISTING_JS)
             if not scrolled:
                 break
             await page.wait_for_timeout(750)
+            await self._pause()
         else:
             warnings.append("收藏清点达到安全扫描上限，结果不完整")
 
+        if self._over_work_limit(len(works)):
+            warnings.append(f"收藏清点达到 {self.max_works} 条上限，结果不完整")
         reported = _optional_count(snapshot.get("reported_count"))
         observed = sum(folder_id is None or folder_id in work.folder_ids for work in works)
         if reported is not None and reported != observed:

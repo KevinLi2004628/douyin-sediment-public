@@ -13,7 +13,6 @@ from douyin_wiki.adapters.media import (
     CdnCaptureOutcome,
     VisionOCR,
     YtDlpDownloader,
-    _chromium_cookie_databases,
     _collect_aweme_media_anchors,
     _info_from_aweme_detail,
     _inspect_chromium_auth_cookies,
@@ -144,7 +143,7 @@ def test_downloads_preferred_cover(monkeypatch, tmp_path: Path) -> None:
 
 
 def test_inspects_chromium_cookie_expiry_without_reading_values(tmp_path: Path) -> None:
-    profile = tmp_path / "Profile 1"
+    profile = tmp_path / "Default"
     database = profile / "Network" / "Cookies"
     database.parent.mkdir(parents=True)
     with sqlite3.connect(database) as connection:
@@ -158,8 +157,7 @@ def test_inspects_chromium_cookie_expiry_without_reading_values(tmp_path: Path) 
             (".douyin.com", "irrelevant", 99_999_999_999_999_999),
         )
 
-    settings = MediaSettings(browser="chrome", browser_profile=str(profile))
-    assert _chromium_cookie_databases(settings) == [database]
+    assert _playwright_profile_cookie_databases(tmp_path) == [database]
     state, count, source = _inspect_chromium_auth_cookies([database])
     assert (state, count, source) == ("available", 1, database)
 
@@ -224,12 +222,8 @@ async def test_video_auth_primary_path_ready_ignores_yt_dlp(
     async def ranged(_url: str):
         return "已下载开头 4096 字节。"
 
-    async def supplement(_url: str):
-        return "yt-dlp 补充探测失败，未作为判定依据。Fresh cookies are needed"
-
     monkeypatch.setattr(downloader, "_capture_cdn_outcome", captured)
     monkeypatch.setattr(downloader, "_range_probe_note", ranged)
-    monkeypatch.setattr(downloader, "_yt_dlp_supplement_note", supplement)
     result = await downloader.check_auth(video_url="https://www.douyin.com/video/123")
     assert result.state == "ready" and result.ok is True and result.server_verified is True
     assert "4096" in result.detail
@@ -254,11 +248,7 @@ async def test_video_auth_primary_path_login_failure_ignores_yt_dlp(
     async def captured(_url: str):
         return CdnCaptureOutcome(login_required=True, error="页面要求登录")
 
-    async def supplement(_url: str):
-        return "yt-dlp 补充探测成功，未作为判定依据。"
-
     monkeypatch.setattr(downloader, "_capture_cdn_outcome", captured)
-    monkeypatch.setattr(downloader, "_yt_dlp_supplement_note", supplement)
     result = await downloader.check_auth(video_url="https://www.douyin.com/video/123")
     assert result.state == "needs_login" and result.ok is False
     assert result.server_verified is True
@@ -280,11 +270,7 @@ async def test_video_auth_primary_path_network_error_is_unconfirmed(
     async def captured(_url: str):
         return CdnCaptureOutcome(error="TimeoutError：Timeout 60000ms exceeded")
 
-    async def supplement(_url: str):
-        return "yt-dlp 补充探测成功，未作为判定依据。"
-
     monkeypatch.setattr(downloader, "_capture_cdn_outcome", captured)
-    monkeypatch.setattr(downloader, "_yt_dlp_supplement_note", supplement)
     result = await downloader.check_auth(video_url="https://www.douyin.com/video/123")
     assert result.state == "unavailable" and result.ok is False
     assert result.server_verified is False
@@ -320,7 +306,10 @@ async def test_cdn_download_merges_audio_after_both_streams_exist(
             },
         )
 
-    monkeypatch.setattr(downloader, "_capture_cdn_url", captured)
+    async def outcome(url):
+        return CdnCaptureOutcome(media=await captured(url))
+
+    monkeypatch.setattr(downloader, "_capture_cdn_outcome", outcome)
     calls: list[str] = []
 
     def fake_run(command: list[str], *, timeout: float = 3600):
@@ -342,6 +331,12 @@ async def test_cdn_download_merges_audio_after_both_streams_exist(
             raise AssertionError(f"unexpected command: {command}")
         return subprocess.CompletedProcess(command, 0, "", "")
 
+    async def direct(url, target, media_type):
+        result = fake_run(["download", url])
+        if result.returncode:
+            raise ExternalToolError("媒体下载失败")
+
+    monkeypatch.setattr(downloader, "_download_direct", direct)
     monkeypatch.setattr("douyin_wiki.adapters.media._run", fake_run)
     metadata = await downloader.download("https://www.douyin.com/video/123", "123", tmp_path)
     assert calls == ["video", "audio", "merge"]
@@ -367,11 +362,10 @@ async def test_cdn_video_with_existing_audio_does_not_replace_original_track(
             page_title="目标视频",
         )
 
-    async def no_secondary(_url: str, _target_dir: Path):
-        return {}
+    async def outcome(url):
+        return CdnCaptureOutcome(media=await captured(url))
 
-    monkeypatch.setattr(downloader, "_capture_cdn_url", captured)
-    monkeypatch.setattr(downloader, "_fetch_info_json", no_secondary)
+    monkeypatch.setattr(downloader, "_capture_cdn_outcome", outcome)
     calls: list[str] = []
 
     def fake_run(command: list[str], *, timeout: float = 3600):
@@ -383,6 +377,12 @@ async def test_cdn_video_with_existing_audio_does_not_replace_original_track(
         (tmp_path / "original.mp4").write_bytes(b"video-with-original-audio")
         return subprocess.CompletedProcess(command, 0, "", "")
 
+    async def direct(url, target, media_type):
+        result = fake_run(["download", url])
+        if result.returncode:
+            raise ExternalToolError("媒体下载失败")
+
+    monkeypatch.setattr(downloader, "_download_direct", direct)
     monkeypatch.setattr("douyin_wiki.adapters.media._run", fake_run)
     metadata = await downloader.download("https://www.douyin.com/video/123", "123", tmp_path)
     assert calls == ["video", "probe"]
@@ -408,7 +408,10 @@ async def test_cdn_audio_failure_does_not_return_silent_video(
             },
         )
 
-    monkeypatch.setattr(downloader, "_capture_cdn_url", captured)
+    async def outcome(url):
+        return CdnCaptureOutcome(media=await captured(url))
+
+    monkeypatch.setattr(downloader, "_capture_cdn_outcome", outcome)
 
     def fake_run(command: list[str], *, timeout: float = 3600):
         if command[0] == "ffprobe":
@@ -418,13 +421,19 @@ async def test_cdn_audio_failure_does_not_return_silent_video(
             return subprocess.CompletedProcess(command, 0, "", "")
         return subprocess.CompletedProcess(command, 1, "", "audio download failed")
 
+    async def direct(url, target, media_type):
+        result = fake_run(["download", url])
+        if result.returncode:
+            raise ExternalToolError("媒体下载失败")
+
+    monkeypatch.setattr(downloader, "_download_direct", direct)
     monkeypatch.setattr("douyin_wiki.adapters.media._run", fake_run)
     with pytest.raises(ExternalToolError):
         await downloader.download("https://www.douyin.com/video/123", "123", tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_silent_cdn_video_with_unbound_audio_uses_page_fallback(
+async def test_silent_cdn_video_with_unbound_audio_stops(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     downloader = YtDlpDownloader(MediaSettings(), tmp_path / "browser")
@@ -435,7 +444,10 @@ async def test_silent_cdn_video_with_unbound_audio_uses_page_fallback(
             unbound_audio_seen=True,
         )
 
-    monkeypatch.setattr(downloader, "_capture_cdn_url", captured)
+    async def outcome(url):
+        return CdnCaptureOutcome(media=await captured(url))
+
+    monkeypatch.setattr(downloader, "_capture_cdn_outcome", outcome)
     calls: list[str] = []
 
     def fake_run(command: list[str], *, timeout: float = 3600):
@@ -446,20 +458,18 @@ async def test_silent_cdn_video_with_unbound_audio_uses_page_fallback(
             calls.append("cdn")
             (tmp_path / "original.mp4").write_bytes(b"silent-cdn")
             return subprocess.CompletedProcess(command, 0, "", "")
-        assert command[-1] == "https://www.douyin.com/video/123"
-        assert "--cookies-from-browser" in command
-        calls.append("fallback")
-        assert not (tmp_path / "original.mp4").exists()
-        (tmp_path / "original.mp4").write_bytes(b"page-video-with-audio")
-        (tmp_path / "original.info.json").write_text(
-            '{"id":"123","title":"目标视频"}', encoding="utf-8"
-        )
-        return subprocess.CompletedProcess(command, 0, "", "")
+        raise AssertionError("页面下载回退已移除")
 
+    async def direct(url, target, media_type):
+        result = fake_run(["download", url])
+        if result.returncode:
+            raise ExternalToolError("媒体下载失败")
+
+    monkeypatch.setattr(downloader, "_download_direct", direct)
     monkeypatch.setattr("douyin_wiki.adapters.media._run", fake_run)
-    metadata = await downloader.download("https://www.douyin.com/video/123", "123", tmp_path)
-    assert calls == ["cdn", "probe", "fallback"]
-    assert Path(metadata.media_path).read_bytes() == b"page-video-with-audio"
+    with pytest.raises(ExternalToolError, match="音轨"):
+        await downloader.download("https://www.douyin.com/video/123", "123", tmp_path)
+    assert calls == ["cdn", "probe"]
 
 
 @pytest.mark.asyncio
@@ -485,7 +495,10 @@ async def test_silent_cdn_page_fallback_does_not_mislabel_fresh_cookie_error(
             unbound_audio_seen=True,
         )
 
-    monkeypatch.setattr(downloader, "_capture_cdn_url", captured)
+    async def outcome(url):
+        return CdnCaptureOutcome(media=await captured(url))
+
+    monkeypatch.setattr(downloader, "_capture_cdn_outcome", outcome)
 
     def fake_run(command: list[str], *, timeout: float = 3600):
         if command[0] == "ffprobe":
@@ -497,8 +510,14 @@ async def test_silent_cdn_page_fallback_does_not_mislabel_fresh_cookie_error(
             command, 1, "", "ERROR: Fresh cookies (not necessarily logged in) are needed"
         )
 
+    async def direct(url, target, media_type):
+        result = fake_run(["download", url])
+        if result.returncode:
+            raise ExternalToolError("媒体下载失败")
+
+    monkeypatch.setattr(downloader, "_download_direct", direct)
     monkeypatch.setattr("douyin_wiki.adapters.media._run", fake_run)
-    with pytest.raises(ExternalToolError, match="不能判定为需要重新登录") as exc_info:
+    with pytest.raises(ExternalToolError, match="音轨") as exc_info:
         await downloader.download("https://www.douyin.com/video/123", "123", tmp_path)
     assert not isinstance(exc_info.value, CookieRequiredError)
 
@@ -520,13 +539,9 @@ async def test_fresh_cookies_error_with_local_login_is_not_reported_as_login_req
         MediaSettings(browser="chrome", browser_profile=str(profile)), tmp_path / "browser"
     )
 
-    async def no_cdn(_url: str):
-        return None
-
     async def no_outcome(_url: str):
         return CdnCaptureOutcome()
 
-    monkeypatch.setattr(downloader, "_capture_cdn_url", no_cdn)
     monkeypatch.setattr(downloader, "_capture_cdn_outcome", no_outcome)
     monkeypatch.setattr(
         "douyin_wiki.adapters.media._run",
@@ -538,7 +553,7 @@ async def test_fresh_cookies_error_with_local_login_is_not_reported_as_login_req
     result = await downloader.check_auth(video_url="https://www.douyin.com/video/123")
     assert result.state == "unavailable" and result.ok is False
     assert result.state != "needs_login"
-    with pytest.raises(ExternalToolError, match="不能判定为需要重新登录") as exc_info:
+    with pytest.raises(ExternalToolError, match="媒体地址") as exc_info:
         await downloader.download("https://www.douyin.com/video/123", "123", tmp_path)
     assert not isinstance(exc_info.value, CookieRequiredError)
 
@@ -805,6 +820,12 @@ async def test_capture_rebinds_cdn_to_aweme_play_addr(
             await asyncio.sleep(max(ms, 0) / 1000)
 
     class FakeContext:
+        async def route(self, *args):
+            pass
+
+        async def route_web_socket(self, *args):
+            pass
+
         pages: list = []
 
         async def new_page(self):
@@ -947,6 +968,12 @@ async def test_capture_keeps_collecting_for_late_target_after_mime_pair(
             await asyncio.sleep(max(ms, 0) / 1000)
 
     class FakeContext:
+        async def route(self, *args):
+            pass
+
+        async def route_web_socket(self, *args):
+            pass
+
         pages: list = []
 
         async def new_page(self):
@@ -981,7 +1008,7 @@ async def test_capture_keeps_collecting_for_late_target_after_mime_pair(
 
 
 @pytest.mark.asyncio
-async def test_cdn_download_renames_retained_audio_to_mp4(
+async def test_cdn_download_stores_audio_at_stable_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     downloader = YtDlpDownloader(MediaSettings(), tmp_path / "browser")
@@ -1000,7 +1027,10 @@ async def test_cdn_download_renames_retained_audio_to_mp4(
             },
         )
 
-    monkeypatch.setattr(downloader, "_capture_cdn_url", captured)
+    async def outcome(url):
+        return CdnCaptureOutcome(media=await captured(url))
+
+    monkeypatch.setattr(downloader, "_capture_cdn_outcome", outcome)
 
     def fake_run(command: list[str], *, timeout: float = 3600):
         if command[0] == "ffprobe":
@@ -1015,6 +1045,10 @@ async def test_cdn_download_renames_retained_audio_to_mp4(
             raise AssertionError(f"unexpected command: {command}")
         return subprocess.CompletedProcess(command, 0, "", "")
 
+    async def direct(url, target, media_type):
+        target.write_bytes(media_type.encode())
+
+    monkeypatch.setattr(downloader, "_download_direct", direct)
     monkeypatch.setattr("douyin_wiki.adapters.media._run", fake_run)
     await downloader.download("https://www.douyin.com/video/123", "123", tmp_path)
     assert (tmp_path / "audio.mp4").exists()
@@ -1022,7 +1056,7 @@ async def test_cdn_download_renames_retained_audio_to_mp4(
 
 
 @pytest.mark.asyncio
-async def test_cdn_download_fetches_secondary_info_when_creator_missing(
+async def test_cdn_download_does_not_fetch_secondary_info(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     downloader = YtDlpDownloader(MediaSettings(), tmp_path / "browser")
@@ -1034,29 +1068,19 @@ async def test_cdn_download_fetches_secondary_info_when_creator_missing(
             info={"title": "仅有标题"},
         )
 
-    async def secondary(_url: str, _target_dir: Path):
-        return {
-            "channel": "补全作者",
-            "creator_sec_uid": "MS4wLjABAAAAfilled",
-            "channel_url": "https://www.douyin.com/user/MS4wLjABAAAAfilled",
-            "thumbnails": [{"id": "cover", "url": "https://example.invalid/cover.jpg"}],
-            "description": "补全简介",
-        }
+    async def outcome(url):
+        return CdnCaptureOutcome(media=await captured(url))
 
-    monkeypatch.setattr(downloader, "_capture_cdn_url", captured)
-    monkeypatch.setattr(downloader, "_fetch_info_json", secondary)
+    monkeypatch.setattr(downloader, "_capture_cdn_outcome", outcome)
 
-    def fake_run(command: list[str], *, timeout: float = 3600):
-        if "media-video.mp4" in command[-1]:
-            (tmp_path / "original.mp4").write_bytes(b"video")
-            return subprocess.CompletedProcess(command, 0, "", "")
-        raise AssertionError(f"unexpected command: {command}")
+    async def direct(url, target, media_type):
+        target.write_bytes(b"video")
 
-    monkeypatch.setattr("douyin_wiki.adapters.media._run", fake_run)
+    monkeypatch.setattr(downloader, "_download_direct", direct)
     metadata = await downloader.download("https://www.douyin.com/video/123", "123", tmp_path)
-    assert metadata.author == "补全作者"
-    assert metadata.creator_sec_uid == "MS4wLjABAAAAfilled"
-    assert metadata.description == "补全简介"
+    assert metadata.title == "仅有标题"
+    assert metadata.author is None
+    assert metadata.creator_sec_uid is None
 
 
 @pytest.mark.asyncio
@@ -1148,6 +1172,12 @@ async def test_capture_awaits_aweme_payload_tasks_before_merge(
             await asyncio.sleep(max(ms, 0) / 1000)
 
     class FakeContext:
+        async def route(self, *args):
+            pass
+
+        async def route_web_socket(self, *args):
+            pass
+
         pages: list = []
 
         async def new_page(self):
@@ -1256,6 +1286,12 @@ async def test_capture_does_not_stall_on_hung_aweme_json(
             await asyncio.sleep(max(ms, 0) / 1000)
 
     class FakeContext:
+        async def route(self, *args):
+            pass
+
+        async def route_web_socket(self, *args):
+            pass
+
         pages: list = []
 
         async def new_page(self):
@@ -1312,8 +1348,8 @@ def test_playwright_profile_cookie_databases(tmp_path: Path) -> None:
     assert _playwright_profile_cookie_databases(profile) == [database]
 
 
-def test_cookie_spec_falls_back_when_profile_has_no_usable_session(tmp_path: Path) -> None:
-    """Cookie DB file existence alone must not beat system Chrome with a live session."""
+def test_cookie_spec_rejects_missing_dedicated_session(tmp_path: Path) -> None:
+    """A valid system session cannot replace the dedicated session."""
     profile_dir = tmp_path / "browser-profile"
     empty_db = profile_dir / "Default" / "Cookies"
     empty_db.parent.mkdir(parents=True)
@@ -1335,10 +1371,8 @@ def test_cookie_spec_falls_back_when_profile_has_no_usable_session(tmp_path: Pat
         )
 
     settings = MediaSettings(browser="chrome", browser_profile=str(chrome_profile))
-    spec, source, kind = preferred_yt_dlp_cookie_spec(profile_dir, settings)
-    assert kind == "system_browser"
-    assert spec == f"chrome:{chrome_profile}"
-    assert "browser cookie store" in source
+    with pytest.raises(CookieRequiredError):
+        preferred_yt_dlp_cookie_spec(profile_dir, settings)
 
     # Usable Playwright cookies still win over system Chrome.
     with sqlite3.connect(empty_db) as connection:
@@ -1409,17 +1443,11 @@ async def test_side_paths_prefer_playwright_profile_cookies(
     assert result.state == "unavailable"
     assert result.cookie_source == str(profile_dir)
     assert "未作为判定依据" in result.detail
-    assert "--cookies-from-browser" in seen[0]
-    assert seen[0][seen[0].index("--cookies-from-browser") + 1] == spec
-
-    # _fetch_info_json also uses the preferred spec.
-    seen.clear()
-    await downloader._fetch_info_json("https://www.douyin.com/video/123", tmp_path / "out")
-    assert seen and seen[0][seen[0].index("--cookies-from-browser") + 1] == spec
+    assert seen == []
 
 
 @pytest.mark.asyncio
-async def test_cdn_merge_picks_largest_video_and_audio(
+async def test_cdn_merge_uses_direct_download_paths(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     downloader = YtDlpDownloader(MediaSettings(), tmp_path / "browser")
@@ -1439,12 +1467,11 @@ async def test_cdn_merge_picks_largest_video_and_audio(
             },
         )
 
-    monkeypatch.setattr(downloader, "_capture_cdn_url", captured)
+    async def outcome(url):
+        return CdnCaptureOutcome(media=await captured(url))
 
-    async def no_secondary(_url: str, _target_dir: Path):
-        return {}
+    monkeypatch.setattr(downloader, "_capture_cdn_outcome", outcome)
 
-    monkeypatch.setattr(downloader, "_fetch_info_json", no_secondary)
     merge_inputs: list[str] = []
 
     def fake_run(command: list[str], *, timeout: float = 3600):
@@ -1465,6 +1492,10 @@ async def test_cdn_merge_picks_largest_video_and_audio(
             raise AssertionError(command)
         return subprocess.CompletedProcess(command, 0, "", "")
 
+    async def direct(url, target, media_type):
+        target.write_bytes(media_type.encode())
+
+    monkeypatch.setattr(downloader, "_download_direct", direct)
     monkeypatch.setattr("douyin_wiki.adapters.media._run", fake_run)
     await downloader.download("https://www.douyin.com/video/123", "123", tmp_path)
     assert merge_inputs[0].endswith("original.mp4")

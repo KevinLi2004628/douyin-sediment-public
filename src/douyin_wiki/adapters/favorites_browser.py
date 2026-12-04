@@ -7,8 +7,14 @@ from collections import OrderedDict
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from ..errors import ExternalToolError
-from .favorites_api import RawFavoritePage, Resource, parse_favorite_page, stable_id
+from ..errors import CollectionPausedError, ExternalToolError
+from .favorites_api import (
+    RawFavoritePage,
+    Resource,
+    parse_favorite_page,
+    pause_reason,
+    stable_id,
+)
 
 _PATHS = {
     "directory": "/aweme/v1/web/collects/list/",
@@ -272,7 +278,12 @@ class FavoritesBrowserClient:
                                     }
                                 )
                             raw = await future
-                            if raw.http_status == 429 or 500 <= raw.http_status <= 599:
+                            if raw.http_status == 429:
+                                # Rate limiting is never retried automatically.
+                                raise CollectionPausedError("rate_limit")
+                            if 500 <= raw.http_status <= 599:
+                                if reason := pause_reason(raw.body):
+                                    raise CollectionPausedError(reason)
                                 raise _RetryableError()
                             parse_favorite_page(raw)
                             return raw

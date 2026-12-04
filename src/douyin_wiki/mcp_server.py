@@ -5,7 +5,7 @@ import warnings
 from typing import Any, Literal
 
 from mcp.server import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
 from .config import load_config
 from .errors import DouyinWikiError
@@ -107,6 +107,11 @@ class DouyinWikiMCP(MCPServer):
                     }
                 }
                 raise ToolError(json.dumps(payload, ensure_ascii=False, default=str)) from cause
+            # The SDK hides the text of unexpected exceptions; our ValueErrors are
+            # deliberate checks whose reason Codex needs in order to fix the submission.
+            reason = exc.__cause__
+            if isinstance(exc, UnexpectedToolError) and isinstance(reason, ValueError):
+                raise ToolError(f"{name} 被拒绝：{reason}") from reason
             raise
 
 
